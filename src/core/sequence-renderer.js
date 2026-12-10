@@ -6,7 +6,7 @@
  * file_packet_meta + drawtext, .cube LUTs, BT.709 color tagging, and optional
  * target-filesize CRF search (for web embeds and strict upload limits).
  */
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -32,6 +32,25 @@ const DEFAULT_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.
  * Natural sort comparator so frame_2.png sorts before frame_10.png.
  */
 const naturalCompare = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
+
+/**
+ * Check whether the active ffmpeg binary includes the drawtext filter (libfreetype).
+ */
+let _drawtextBin = null;
+let _drawtextAvailable = null;
+function hasDrawtextFilter() {
+  const bin = ffmpegBin();
+  if (_drawtextAvailable !== null && _drawtextBin === bin) return _drawtextAvailable;
+  try {
+    const r = spawnSync(bin, ['-hide_banner', '-filters'], { encoding: 'utf-8', timeout: 8000 });
+    _drawtextBin = bin;
+    _drawtextAvailable = /\bdrawtext\b/.test(r.stdout || '');
+  } catch {
+    _drawtextBin = bin;
+    _drawtextAvailable = false;
+  }
+  return _drawtextAvailable;
+}
 
 /**
  * Discover a usable system TTF/OTF font for drawtext when caller omits fontFile.
@@ -227,6 +246,9 @@ async function renderSequence(options) {
 
   let resolvedFont = fontFile || null;
   if (labels) {
+    if (!hasDrawtextFilter()) {
+      throw new Error('renderSequence: labels require ffmpeg compiled with the drawtext filter (libfreetype).');
+    }
     resolvedFont = resolvedFont || findDefaultFont();
     if (!resolvedFont || !fs.existsSync(resolvedFont)) {
       throw new Error('renderSequence: labels require a valid fontFile (no system TTF font auto-detected).');
@@ -352,4 +374,4 @@ async function renderSequence(options) {
   }
 }
 
-module.exports = { renderSequence, buildSequenceManifest, nextCrfForSize, findDefaultFont };
+module.exports = { renderSequence, buildSequenceManifest, nextCrfForSize, findDefaultFont, hasDrawtextFilter };

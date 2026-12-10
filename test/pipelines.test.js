@@ -175,8 +175,10 @@ async function main() {
       assert.ok(Math.abs(p.video.duration - p.audio.duration) <= 0.15, `A/V drift too high: v=${p.video.duration} a=${p.audio.duration}`);
     });
 
-    // 3. renderSequence: natural-sorted dir + LUT + labels + targetBytes CRF search
-    await step('renderSequence renders image dir with LUT, per-frame labels, and targetBytes', async () => {
+    // 3. renderSequence: natural-sorted dir + LUT + optional labels + targetBytes CRF search
+    const { hasDrawtextFilter } = require('../src/core/sequence-renderer.js');
+    const canDrawtext = hasDrawtextFilter();
+    await step(`renderSequence renders image dir with LUT${canDrawtext ? ', per-frame labels,' : ''} and targetBytes`, async () => {
       const out = path.join(tmp, 'seq.mp4');
       const res = await lib.renderSequence({
         inputDir: framesDir,
@@ -185,7 +187,7 @@ async function main() {
         width: 160,
         height: 160,
         lutPath,
-        labels: (_f, idx) => `2026-12-10 0${idx}:00 UTC`,
+        ...(canDrawtext ? { labels: (_f, idx) => `2026-12-10 0${idx}:00 UTC` } : {}),
         codec: 'libx264',
         targetBytes: { min: 1000, max: 500000 },
       });

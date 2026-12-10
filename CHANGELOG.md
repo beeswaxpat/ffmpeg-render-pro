@@ -3,6 +3,15 @@
 All notable changes to `ffmpeg-render-pro` are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.6.1] - 2026-12-10
+
+Cleanup and cross-platform polish patch on top of `1.6.0`.
+
+### Fixed
+- **macOS `renderSequence` without `drawtext`:** Added a `hasDrawtextFilter()` check so passing `labels` on FFmpeg builds compiled without `libfreetype` (such as Homebrew's default macOS formula) fails with a clear message instead of a raw FFmpeg filtergraph error, and `test/pipelines.test.js` skips only the `labels` option on those builds so the full 12-runner CI matrix passes.
+- **MCP Registry metadata:** Trimmed `server.json` description under the 100-character registry limit and added a test guard in `test/mcp-smoke.js`. Extended the npm post-publish check window in `release.yml` to 240s.
+- **Docs & packaging cleanup:** Removed the dead `store.chronoverify.com` cookbook link from `README.md`, made MCP setup instructions client-agnostic and removed `.claude/` from the published npm tarball.
+
 ## [1.6.0] - 2026-12-10
 
 Major capability and performance upgrade while staying backward-compatible with `1.5.x`. Adds parallel video processing, image-sequence rendering, long-form crossfade looping, multi-layer ambient audio mixing, delivery profiles, parallel GPU encoding, BT.709 color tagging, and five new MCP tools.

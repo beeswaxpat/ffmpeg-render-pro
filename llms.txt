@@ -1,6 +1,6 @@
 # ffmpeg-render-pro
 
-ffmpeg-render-pro is a Node.js FFmpeg toolkit (CLI, library, and 12-tool stdio MCP server) for parallel video processing, timelapses, image sequences, long-form crossfade loops, multi-layer audio mixing, color grading, and parallel frame-by-frame rendering from code. Requires Node.js >= 18 and ffmpeg (on PATH or via FFMPEG_RENDER_PRO_FFMPEG). Version 1.6.0. MIT license.
+ffmpeg-render-pro is a Node.js FFmpeg toolkit (CLI, library, and 12-tool stdio MCP server) for parallel video processing, timelapses, image sequences, long-form crossfade loops, multi-layer audio mixing, color grading, and parallel frame-by-frame rendering from code. Requires Node.js >= 18 and ffmpeg (on PATH or via FFMPEG_RENDER_PRO_FFMPEG). Version 1.6.1. MIT license.
 
 ## Everyday CLI commands
 
@@ -21,7 +21,7 @@ ffmpeg-render-pro is a Node.js FFmpeg toolkit (CLI, library, and 12-tool stdio M
 - No install: `npx ffmpeg-render-pro <command>`
 - Global CLI + MCP binary: `npm install -g ffmpeg-render-pro`
 - Library: `npm install ffmpeg-render-pro`
-- Claude Code MCP: `claude mcp add --transport stdio ffmpeg-render-pro -- npx --yes --package=ffmpeg-render-pro ffmpeg-render-pro-mcp`
+- MCP server (stdio): `npx --yes --package=ffmpeg-render-pro ffmpeg-render-pro-mcp`
 
 ## MCP tools (12)
 
@@ -48,6 +48,5 @@ require('ffmpeg-render-pro') exports processVideo, renderSequence, buildLoop, mi
 
 - README: https://github.com/beeswaxpat/ffmpeg-render-pro#readme
 - CHANGELOG: https://github.com/beeswaxpat/ffmpeg-render-pro/blob/main/CHANGELOG.md
-- Bundled skill: .claude/skills/ffmpeg-render-pipeline/SKILL.md
 - MCP Registry: io.github.beeswaxpat/ffmpeg-render-pro
 - npm: https://www.npmjs.com/package/ffmpeg-render-pro

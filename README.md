@@ -101,10 +101,17 @@ Every output is tagged BT.709 limited range (`-colorspace bt709`) with `-movflag
 
 ## MCP server (for AI agents)
 
-12 stdio tools for Claude Code, Claude Desktop or any MCP client.
+12 stdio tools for any MCP-compatible client.
 
-```bash
-claude mcp add --transport stdio ffmpeg-render-pro -- npx --yes --package=ffmpeg-render-pro ffmpeg-render-pro-mcp
+```json
+{
+  "mcpServers": {
+    "ffmpeg-render-pro": {
+      "command": "npx",
+      "args": ["--yes", "--package=ffmpeg-render-pro", "ffmpeg-render-pro-mcp"]
+    }
+  }
+}
 ```
 
 Tools: `detect_gpu`, `system_info`, `probe_video`, `process_video`, `render_sequence`, `build_loop`, `render_video`, `get_worker_template`, `color_grade`, `merge_audio`, `mix_audio`, `concat_videos`.
