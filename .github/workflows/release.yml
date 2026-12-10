@@ -77,12 +77,12 @@ jobs:
       - name: Published version is live on the registry
         run: |
           TAG="${GITHUB_REF_NAME#v}"
-          for i in 1 2 3 4 5 6; do
+          for i in $(seq 1 24); do
             LIVE="$(npm view ffmpeg-render-pro@"$TAG" version 2>/dev/null || true)"
             [ "$LIVE" = "$TAG" ] && { echo "npm has $LIVE"; exit 0; }
             sleep 10
           done
-          echo "npm did not report $TAG after 60s"; exit 1
+          echo "npm did not report $TAG after 240s"; exit 1
 
   mcp-registry:
     name: publish to MCP Registry (OIDC)

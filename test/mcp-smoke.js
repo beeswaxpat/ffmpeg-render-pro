@@ -405,7 +405,10 @@ function main() {
       if (pkgEntry && pkgEntry.version !== pkg.version) {
         throw new Error('server.json packages[0].version (' + pkgEntry.version + ') != package.json (' + pkg.version + ')');
       }
-      pass('server-json-sync (server.json name + version match package.json)');
+      if (typeof serverJson.description !== 'string' || serverJson.description.length > 100) {
+        throw new Error('server.json description must be <= 100 chars for MCP Registry (got ' + (serverJson.description || '').length + ')');
+      }
+      pass('server-json-sync (server.json name, version, description <=100 chars)');
 
       // 22. CRITICAL protocol hygiene: every stdout byte must be JSON-RPC.
       // Give the transport a beat to flush, then audit the full transcript.
