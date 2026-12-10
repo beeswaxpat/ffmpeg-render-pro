@@ -2,11 +2,28 @@
  * Progress Tracker - Per-worker progress collection and reporting
  *
  * Emits events for the dashboard and terminal display.
- * Writes JSON progress files for the HTML dashboard to consume.
+ * Writes atomic JSON progress files for the HTML dashboard to consume.
  */
 const EventEmitter = require('events');
 const fs = require('fs');
 const path = require('path');
+
+/**
+ * Write JSON atomically (temp file + rename) so the dashboard HTTP server
+ * never observes a half-written JSON file during polling. Falls back to
+ * direct write if Windows holds a transient read lock on the target file.
+ */
+function writeJsonAtomic(filePath, payload) {
+  const text = JSON.stringify(payload);
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, text);
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    fs.writeFileSync(filePath, text);
+  }
+}
 
 class ProgressTracker extends EventEmitter {
   constructor(options = {}) {
@@ -18,10 +35,6 @@ class ProgressTracker extends EventEmitter {
     this.startTime = Date.now();
     this.title = options.title || 'ffmpeg-render-pro';
     this.resolution = options.resolution || '1920x1080';
-    // Where the ANSI terminal ticker is written. Default: process.stdout
-    // (unchanged behavior). Pass null to disable ALL terminal output while
-    // keeping the dashboard JSON writes - required when stdout is a
-    // protocol channel (MCP stdio) rather than a console.
     this._terminalStream = options.terminalStream === undefined ? process.stdout : options.terminalStream;
 
     this.workers = new Array(this.numWorkers).fill(null).map(() => ({
@@ -34,14 +47,7 @@ class ProgressTracker extends EventEmitter {
 
     this._dashboardInterval = null;
     this._previewDir = path.join(this.outputDir, 'preview');
-    // JSON files and the terminal ticker only exist after start(). Guarding on
-    // this keeps a dashboard-less render from writing preview files it never
-    // serves, and from cursor-up redrawing bars that were never drawn (which
-    // overwrote unrelated console output in library use).
     this._started = false;
-    // Progress writes are best-effort (a failed write must never kill a
-    // render), but the first failure gets one stderr warning instead of
-    // the dashboard silently going dark forever.
     this._writeWarned = false;
   }
 
@@ -54,12 +60,10 @@ class ProgressTracker extends EventEmitter {
       fs.mkdirSync(this._previewDir, { recursive: true });
     }
 
-    // Clear stale progress JSON from a previous render into the same output
-    // dir. Leftover worker-*.json files saying done:true made the dashboard
-    // declare RENDER COMPLETE on its first poll of a fresh run.
+    // Clear stale progress JSON from a previous render into the same output dir.
     try {
       for (const name of fs.readdirSync(this._previewDir)) {
-        if (name === 'global.json' || /^worker-\d+\.json$/.test(name)) {
+        if (name === 'global.json' || /^worker-\d+\.json$/.test(name) || name.endsWith('.tmp')) {
           try { fs.unlinkSync(path.join(this._previewDir, name)); } catch {}
         }
       }
@@ -67,14 +71,11 @@ class ProgressTracker extends EventEmitter {
       this._warnWriteFailure(err);
     }
 
-    // Write global config for HTML dashboard, plus a clean per-worker slate
-    // (status 'waiting', done false) so the dashboard starts from zero.
     this._writeGlobalJSON();
     for (let i = 0; i < this.numWorkers; i++) {
       this._writeWorkerJSON(i);
     }
 
-    // Terminal dashboard - tick once/sec: terminal redraw + fresh global.json
     if (this._terminalStream) {
       for (let i = 0; i < this.numWorkers + 1; i++) this._terminalStream.write('\n');
     }
@@ -86,11 +87,6 @@ class ProgressTracker extends EventEmitter {
 
   /**
    * Set the current pipeline phase.
-   * @param {string} phase - Phase key (initializing, spawning, fast-forward,
-   *   rendering, concatenating, grading, merging-audio, complete). The
-   *   terminal 'error' phase is set via fail(), not here. The dashboard
-   *   renders all of these; unknown phases degrade to detail text only.
-   * @param {string} [detail] - Human-readable detail string
    */
   setPhase(phase, detail) {
     this.phase = phase;
@@ -123,11 +119,7 @@ class ProgressTracker extends EventEmitter {
   }
 
   /**
-   * Mark the render as failed (terminal). Stops the ticker and writes an
-   * 'error' phase to global.json so the dashboard shows the failure instead
-   * of freezing at the last good state. Call before stopping the dashboard
-   * server so the page gets at least one poll of the error state.
-   * @param {string|Error} [message] - Human-readable failure description
+   * Mark the render as failed (terminal).
    */
   fail(message) {
     if (this._dashboardInterval) {
@@ -161,7 +153,7 @@ class ProgressTracker extends EventEmitter {
     const elapsed = (Date.now() - this.startTime) / 1000;
     const totalFps = this.workers.reduce((sum, w) => sum + (w.fps || 0), 0);
     const totalFramesRendered = this.workers.reduce((sum, w) => sum + (w.frame || 0), 0);
-    const overallPct = this.totalFrames > 0 ? (totalFramesRendered / this.totalFrames * 100) : 0;
+    const overallPct = this.totalFrames > 0 ? Math.min(100, (totalFramesRendered / this.totalFrames * 100)) : 0;
     const allDone = this.workers.every(w => w.done);
     const maxEta = Math.max(...this.workers.map(w => w.eta || 0));
 
@@ -173,7 +165,7 @@ class ProgressTracker extends EventEmitter {
   _writeGlobalJSON() {
     if (!this._started) return;
     try {
-      fs.writeFileSync(path.join(this._previewDir, 'global.json'), JSON.stringify({
+      writeJsonAtomic(path.join(this._previewDir, 'global.json'), {
         startTime: this.startTime,
         totalFrames: this.totalFrames,
         elapsed: (Date.now() - this.startTime) / 1000,
@@ -182,7 +174,7 @@ class ProgressTracker extends EventEmitter {
         numWorkers: this.numWorkers,
         phase: this.phase,
         phaseDetail: this.phaseDetail,
-      }));
+      });
     } catch (err) {
       this._warnWriteFailure(err);
     }
@@ -192,10 +184,10 @@ class ProgressTracker extends EventEmitter {
     if (!this._started) return;
     try {
       const w = this.workers[workerId];
-      fs.writeFileSync(path.join(this._previewDir, `worker-${workerId}.json`), JSON.stringify({
+      writeJsonAtomic(path.join(this._previewDir, `worker-${workerId}.json`), {
         pct: w.pct, fps: w.fps, eta: w.eta, done: w.done,
         framesRendered: w.frame, status: w.status,
-      }));
+      });
     } catch (err) {
       this._warnWriteFailure(err);
     }
@@ -211,17 +203,12 @@ class ProgressTracker extends EventEmitter {
     if (!this._terminalStream) return;
     const s = this.getSummary();
     const lines = [];
-    // Overall summary on the existing header line (same line count as
-    // before, so the cursor-up redraw math is untouched).
     const etaStr = s.maxEta > 0 ? `${Math.round(s.maxEta)}s` : '--';
     lines.push(`\x1b[2K  [${s.elapsed.toFixed(0)}s elapsed] ${s.overallPct.toFixed(1)}% overall | ${s.totalFps.toFixed(1)} fps | ETA ${etaStr}`);
 
-    // Note: global.json is written by the caller (setPhase / interval tick),
-    // not here. Writing it in both places caused 2 disk writes per tick.
-
     for (let i = 0; i < this.numWorkers; i++) {
       const w = this.workers[i];
-      const pctNum = w.pct || 0;
+      const pctNum = Math.max(0, Math.min(100, w.pct || 0));
       const barLen = 20;
       const filled = Math.round(pctNum / 100 * barLen);
       const bar = '\u2588'.repeat(filled) + '\u2591'.repeat(barLen - filled);
@@ -233,6 +220,8 @@ class ProgressTracker extends EventEmitter {
         statusStr = '\x1b[33mFF\x1b[0m';
       } else if (w.status === 'waiting') {
         statusStr = '\x1b[90mWAITING\x1b[0m';
+      } else if (w.status === 'error') {
+        statusStr = '\x1b[31mERROR\x1b[0m';
       } else {
         statusStr = `${pctNum.toFixed(1)}% | ${(w.fps || 0).toFixed(1)} fps | ETA ${Math.round(w.eta || 0)}s`;
       }

@@ -98,7 +98,11 @@ function main() {
       if (!list.result || !Array.isArray(list.result.tools)) throw new Error('tools/list failed');
       const tools = list.result.tools;
       const toolNames = tools.map(t => t.name).sort();
-      const expected = ['color_grade', 'concat_videos', 'detect_gpu', 'get_worker_template', 'merge_audio', 'render_video', 'system_info'];
+      const expected = [
+        'build_loop', 'color_grade', 'concat_videos', 'detect_gpu', 'get_worker_template',
+        'merge_audio', 'mix_audio', 'probe_video', 'process_video', 'render_sequence',
+        'render_video', 'system_info',
+      ];
       for (const t of expected) {
         if (!toolNames.includes(t)) throw new Error('missing tool: ' + t);
       }
@@ -117,13 +121,13 @@ function main() {
 
       // 4. annotation values: writers destructive, probes read-only
       const byName = Object.fromEntries(tools.map(t => [t.name, t]));
-      for (const name of ['render_video', 'color_grade', 'merge_audio', 'concat_videos']) {
+      for (const name of ['render_video', 'process_video', 'render_sequence', 'build_loop', 'color_grade', 'merge_audio', 'mix_audio', 'concat_videos']) {
         const a = byName[name].annotations;
         if (a.destructiveHint !== true) throw new Error(name + ' should have destructiveHint: true');
         if (a.idempotentHint !== false) throw new Error(name + ' should have idempotentHint: false');
         if (a.openWorldHint !== false) throw new Error(name + ' should have openWorldHint: false');
       }
-      for (const name of ['detect_gpu', 'system_info', 'get_worker_template']) {
+      for (const name of ['detect_gpu', 'system_info', 'get_worker_template', 'probe_video']) {
         const a = byName[name].annotations;
         if (a.readOnlyHint !== true) throw new Error(name + ' should have readOnlyHint: true');
         if (a.openWorldHint !== false) throw new Error(name + ' should have openWorldHint: false');
@@ -336,6 +340,51 @@ function main() {
       }
       if (!fs.existsSync(csc.outputPath)) throw new Error('concat_videos output file missing: ' + csc.outputPath);
       pass('concat_videos (real stream-copy concat, validated, file on disk)');
+
+      // 19b. REAL probe_video on the concatenated MP4
+      mcp.stdin.write(request(17, 'tools/call', { name: 'probe_video', arguments: {
+        file_path: concatOut,
+      } }));
+      const probed = await waitFor(17, 20000);
+      if (!probed.result || probed.result.isError) throw new Error('probe_video failed: ' + JSON.stringify(probed));
+      const psc = probed.result.structuredContent;
+      if (!psc || !psc.video || psc.video.width !== 64 || psc.faststart !== true) {
+        throw new Error('probe_video structuredContent unexpected: ' + JSON.stringify(psc));
+      }
+      pass('probe_video (probed concat output: 64x64, faststart=true)');
+
+      // 19c. REAL process_video (scale + preset + blend)
+      const procOut = path.join(tmpDir, 'processed.mp4');
+      mcp.stdin.write(request(18, 'tools/call', { name: 'process_video', arguments: {
+        input_path: concatOut,
+        output_path: procOut,
+        width: 128, height: 128, fps: 8, target_duration: 1,
+        preset: 'lunar', codec: 'libx264', workers: 1,
+      } }));
+      const procRes = await waitFor(18, 60000);
+      if (!procRes.result || procRes.result.isError) throw new Error('process_video failed: ' + JSON.stringify(procRes));
+      const prsc = procRes.result.structuredContent;
+      if (!prsc || prsc.width !== 128 || prsc.height !== 128 || !fs.existsSync(prsc.outputPath)) {
+        throw new Error('process_video structuredContent unexpected: ' + JSON.stringify(prsc));
+      }
+      pass('process_video (real resize + target_duration + lunar preset)');
+
+      // 19d. REAL build_loop
+      const loopOut = path.join(tmpDir, 'looped.mp4');
+      mcp.stdin.write(request(19, 'tools/call', { name: 'build_loop', arguments: {
+        input_path: procOut,
+        output_path: loopOut,
+        target_duration: 2.5,
+        crossfade: 0.2,
+        codec: 'libx264',
+      } }));
+      const loopRes = await waitFor(19, 60000);
+      if (!loopRes.result || loopRes.result.isError) throw new Error('build_loop failed: ' + JSON.stringify(loopRes));
+      const lsc = loopRes.result.structuredContent;
+      if (!lsc || lsc.actualDuration < 2.0 || !fs.existsSync(lsc.outputPath)) {
+        throw new Error('build_loop structuredContent unexpected: ' + JSON.stringify(lsc));
+      }
+      pass('build_loop (seamless crossfaded loop, ' + lsc.actualDuration.toFixed(2) + 's)');
 
       // 20. Version should match package.json
       const pkg = require('../package.json');

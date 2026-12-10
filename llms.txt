@@ -1,23 +1,20 @@
 # ffmpeg-render-pro
 
-ffmpeg-render-pro is a Node.js toolkit that renders video from code in parallel. The user
-(or agent) writes one function, renderFrame(frameNum, buffer), that paints raw BGRA pixels;
-the toolkit splits the frame range across worker threads, encodes one MP4 segment per worker
-through ffmpeg, joins the segments with stream copy (no re-encode), and serves a live
-dashboard on 127.0.0.1. It also detects GPU encoders (NVENC, VideoToolbox, AMF, VA-API, QSV),
-grades color, merges audio, and concatenates videos. Requires Node.js >= 18 and ffmpeg (on
-PATH, or via FFMPEG_RENDER_PRO_FFMPEG). Version 1.5.2. MIT license.
+ffmpeg-render-pro is a Node.js FFmpeg toolkit (CLI, library, and 12-tool stdio MCP server) for parallel video processing, timelapses, image sequences, long-form crossfade loops, multi-layer audio mixing, color grading, and parallel frame-by-frame rendering from code. Requires Node.js >= 18 and ffmpeg (on PATH or via FFMPEG_RENDER_PRO_FFMPEG). Version 1.6.0. MIT license.
 
-## The three-step path (humans and agents)
+## Everyday CLI commands
 
-1. Prove the setup: `npx ffmpeg-render-pro benchmark` (5 s test render, dashboard opens).
-2. Get a worker: `npx ffmpeg-render-pro init my-worker.js`, or over MCP call get_worker_template
-   and save its `starterSource` to a file. Edit renderFrame() only.
-3. Render: `npx ffmpeg-render-pro render my-worker.js --duration=5`, or over MCP call
-   render_video with worker_script set to that file.
-
-Both bundled workers can be rendered as-is: starter-worker.js (gradient, edit-me file) and
-basic-worker.js (particle test scene). get_worker_template returns both paths.
+- `npx ffmpeg-render-pro process <video> --profile=yt-short --target-duration=60 --interpolate=mci --output=short.mp4`
+- `npx ffmpeg-render-pro sequence <frames-dir> --fps=30 --lut=curve.cube --max-mb=10 --output=timelapse.mp4`
+- `npx ffmpeg-render-pro loop <video> --duration=3600 --crossfade=3 --output=1hr.mp4`
+- `npx ffmpeg-render-pro mix-audio --video=in.mp4 --layer=main.wav:1.0 --layer=bg.wav:0.45 --accent=fx.wav:60:0.16 --loudness=ambient --output=final.mp4`
+- `npx ffmpeg-render-pro grade <video> --preset=lunar --output=graded.mp4` (presets: noir, warm, cool, cinematic, vintage, lunar, solar, deep-space, or `--lut=file.cube`)
+- `npx ffmpeg-render-pro merge-audio <video> <audio> --normalize --two-pass --loudness=shorts --output=final.mp4`
+- `npx ffmpeg-render-pro concat <a.mp4> <b.mp4> --output=joined.mp4`
+- `npx ffmpeg-render-pro probe <file> [--json]`
+- `npx ffmpeg-render-pro profiles` (yt-short, yt-short-60, yt-ambient, yt-1080p, yt-4k, web-loop)
+- `npx ffmpeg-render-pro benchmark` / `init [my-worker.js]` / `render <worker.js> [--gpu]`
+- `npx ffmpeg-render-pro info` / `detect-gpu` / `version`
 
 ## Install
 
@@ -26,52 +23,31 @@ basic-worker.js (particle test scene). get_worker_template returns both paths.
 - Library: `npm install ffmpeg-render-pro`
 - Claude Code MCP: `claude mcp add --transport stdio ffmpeg-render-pro -- npx --yes --package=ffmpeg-render-pro ffmpeg-render-pro-mcp`
 
-## MCP tools (7)
+## MCP tools (12)
 
-- get_worker_template: worker contract + starterSource/starterPath (edit renderFrame only) + templatePath (reference scene). Call first.
-- render_video: parallel render from worker_script; duration required; fps default 30; progress notifications when the client sends a progressToken; client cancellation stops workers.
-- detect_gpu: probe the best hardware encoder (re-probes each call, 7-day cache).
-- system_info: CPU cores, RAM, recommended worker count for a resolution, ffmpeg version.
-- color_grade: preset (noir, warm, cool, cinematic, vintage) or custom -vf filter.
-- merge_audio: mux audio into video, video stream-copied, audio AAC, optional loop and loudnorm.
-- concat_videos: stream-copy join; inputs probed with ffprobe by default.
+- detect_gpu: probe hardware encoders (NVENC, VideoToolbox, AMF, VA-API, QSV) plus tested concurrent GPU sessions.
+- system_info: CPU cores, RAM, recommended workers, threads/worker, GPU sessions, ffmpeg version.
+- probe_video: inspect duration, size, video/audio streams, color space, and MP4 faststart status.
+- process_video: parallel resize/crop, speed/timelapse, optical-flow minterpolate (with seam-free overlap trim), LUTs, color presets, GPU encoding, and MCP progress.
+- render_sequence: natural-sorted image dir or file list to MP4 with optional .cube LUT, per-frame labels, BT.709 tags, and target max_mb CRF search.
+- build_loop: crossfade loop seam once and expand to target_duration (1h/8h) via instant stream-copy concat.
+- render_video: parallel worker_script frame render with optional profile, use_gpu, crf/cq, progress notifications, and cancellation.
+- get_worker_template: worker contract + starterSource/starterPath + templateSource/templatePath.
+- color_grade: built-in presets, .cube 1D/3D LUTs, or custom -vf filter with BT.709 color tags.
+- merge_audio: mux audio onto video (video stream-copied), supports shorts/ambient/sleep loudness targets, 2-pass linear loudnorm, and fade-in/out.
+- mix_audio: multi-layer bed + timed sparse accents with amix normalize=0, alimiter, YouTube loudness, and optional video mux.
+- concat_videos: stream-copy join with ffprobe compatibility checks.
 
-All tools return structuredContent matching a declared outputSchema. Writers overwrite output_path.
-stdout carries only JSON-RPC frames. For headless renders pass dashboard false and auto_open false.
+All tools return structuredContent matching outputSchema. stdout carries only JSON-RPC frames.
 
-## CLI
+## Library exports
 
-- `init [my-worker.js]` (--force overwrites), `benchmark`, `render <worker.js>`, `info`, `detect-gpu`, `version`
-- Render flags: --width --height (even) --fps --duration --output --workers --max-workers --seed --title --crf --encoder-preset
-- Dashboard flags: --no-dashboard --no-open --port --linger-ms (0 = exit when done)
-
-## Worker contract
-
-A worker runs as a worker_thread. workerData injects: width, height, fps, seed, startFrame,
-endFrame (exclusive), segmentPath, workerId, totalFrames, duration, plus any extra keys from
-renderParallel({ workerData }). The worker renders [startFrame, endFrame) to an MP4 at
-segmentPath and posts to parentPort:
-
-- { type: 'progress', workerId, pct, fps, frame, eta } periodically
-- { type: 'done', workerId } once, after the segment is fully written
-- { type: 'error', workerId, error } on failure (never done after error)
-- { type: 'fast-forward-start', workerId, frames } optional, before replaying state
-
-All segments must share codec, resolution, framerate, and pixel format. Derive all randomness
-from seed for deterministic output.
-
-## Library
-
-require('ffmpeg-render-pro') exports renderParallel, createEncoder, detectGPU, getConfig,
-computeTotalFrames, concatSegments, colorGrade, mergeAudio, startDashboard, ProgressTracker,
-saveCheckpoint, loadCheckpoint, restoreCheckpoint, generateCheckpoints, getEncoderIO,
-getCodecArgs, ffmpegBin, ffprobeBin. renderParallel options include signal (AbortSignal),
-quiet (byte-clean stdout), and dashboardLingerMs (0 to return immediately).
+require('ffmpeg-render-pro') exports processVideo, renderSequence, buildLoop, mixAudio, renderParallel, createEncoder, PROFILES, getProfile, listProfiles, probeMedia, probeMediaSync, isFaststart, detectGPU, getCodecArgs, getEncoderIO, getEncoderCandidates, validateEncoder, probeMaxSessions, isHardwareEncoder, getFFmpegVersion, checkFFmpeg, validateResolution, BT709_COLOR_ARGS, getOptimalWorkers, getConfig, getResolutionTier, computeTotalFrames, ffmpegBin, ffprobeBin, concatSegments, colorGrade, COLOR_PRESETS, mergeAudio, LOUDNESS_PRESETS, startDashboard, ProgressTracker, saveCheckpoint, loadCheckpoint, restoreCheckpoint, generateCheckpoints, listCheckpoints, CHECKPOINT_INTERVAL.
 
 ## Links
 
 - README: https://github.com/beeswaxpat/ffmpeg-render-pro#readme
 - CHANGELOG: https://github.com/beeswaxpat/ffmpeg-render-pro/blob/main/CHANGELOG.md
-- Claude Code skill (in the tarball): .claude/skills/ffmpeg-render-pipeline/SKILL.md
-- MCP Registry name: io.github.beeswaxpat/ffmpeg-render-pro
+- Bundled skill: .claude/skills/ffmpeg-render-pipeline/SKILL.md
+- MCP Registry: io.github.beeswaxpat/ffmpeg-render-pro
 - npm: https://www.npmjs.com/package/ffmpeg-render-pro

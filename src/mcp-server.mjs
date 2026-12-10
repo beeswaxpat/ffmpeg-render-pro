@@ -2,22 +2,24 @@
 /**
  * ffmpeg-render-pro MCP Server
  *
- * Exposes the ffmpeg-render-pro toolkit as Model Context Protocol tools.
- * Runs over stdio transport - compatible with Claude Code, Claude Desktop,
- * and any MCP client.
+ * Exposes the ffmpeg-render-pro toolkit as 12 Model Context Protocol tools
+ * over stdio transport.
  *
  * Tools:
- *   detect_gpu          - Probe available hardware encoders
- *   system_info         - Get render system capabilities (workers, RAM, CPU, ffmpeg)
- *   render_video        - Parallel render with progress notifications + cancellation
- *   get_worker_template - Worker script contract + bundled reference worker source
- *   color_grade         - Apply color grading presets or custom filters
- *   merge_audio         - Combine video + audio (no video re-encode)
+ *   detect_gpu          - Probe hardware encoders + concurrent GPU session capacity
+ *   system_info         - System capabilities (workers, RAM, CPU, GPU, ffmpeg)
+ *   probe_video         - Inspect media resolution, fps, duration, audio, faststart
+ *   render_video        - Parallel code-driven frame render (worker_script)
+ *   get_worker_template - Worker contract + starter/reference worker source
+ *   process_video       - Parallel video resize, timelapse/speed, optical-flow, grade/LUT
+ *   render_sequence     - Image sequence to MP4 (optional LUT, per-frame labels, max bytes)
+ *   build_loop          - Seamless crossfaded long-form loop (1h, 8h, etc.)
+ *   color_grade         - Apply presets, .cube LUTs, or custom -vf filters
+ *   merge_audio         - Combine video + audio (video stream-copied, 1/2-pass loudnorm)
+ *   mix_audio           - Multi-layer ambient audio mixer (bed + background + accents)
  *   concat_videos       - Stream-copy concatenate multiple video files
  *
- * Protocol hygiene: stdout is the JSON-RPC channel. All console output is
- * redirected to stderr below, and renders run with quiet: true, so no
- * library code can ever write a non-protocol byte to stdout.
+ * Protocol hygiene: stdout is strictly JSON-RPC. All console output routes to stderr.
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -26,9 +28,6 @@ import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
 
-// stdout IS the MCP protocol channel. Route every console method that
-// targets stdout to stderr BEFORE loading any core module, so no library
-// banner, warning, or stray log can corrupt JSON-RPC framing.
 const toStderr = console.error.bind(console);
 console.log = toStderr;
 console.info = toStderr;
@@ -37,14 +36,18 @@ console.warn = toStderr;
 const { detectGPU, checkFFmpeg, validateResolution } = require('./core/gpu-detect');
 const { getConfig } = require('./core/config');
 const { renderParallel } = require('./core/parallel-renderer');
+const { processVideo } = require('./core/video-processor');
+const { renderSequence } = require('./core/sequence-renderer');
+const { buildLoop } = require('./core/loop-builder');
 const { colorGrade, PRESETS } = require('./core/color-grade');
 const { mergeAudio } = require('./core/audio-merge');
+const { mixAudio } = require('./core/audio-mixer');
 const { concatSegments } = require('./core/concat');
+const { probeMedia, isFaststart } = require('./core/probe');
+const { PROFILES, getProfile } = require('./core/profiles');
 const path = require('path');
 const fs = require('fs');
 
-// Keep the MCP server's advertised version in sync with package.json
-// so we don't ship stale version metadata to MCP clients.
 let pkgVersion = '0.0.0';
 try {
   pkgVersion = require('../package.json').version || pkgVersion;
@@ -65,19 +68,12 @@ function okResult(text, structuredContent) {
   return { content: [{ type: 'text', text }], structuredContent };
 }
 
-/** Returns an isError result with install guidance when ffmpeg is missing, else null. */
 function ffmpegGate() {
   const ffmpeg = checkFFmpeg();
   if (!ffmpeg.available) return errorResult(`Error: ${ffmpeg.error}`);
   return null;
 }
 
-/**
- * Read the render progress snapshot the ProgressTracker writes for the HTML
- * dashboard (<outputDir>/preview/global.json + worker-N.json). Returns
- * { pct, message } or null when no snapshot exists yet. In-flight pct is
- * capped at 99 so 100 is reserved for the final completion notification.
- */
 function readRenderProgress(previewDir) {
   let global;
   try {
@@ -107,19 +103,23 @@ function readRenderProgress(previewDir) {
   return { pct, message: `${phase}: ${detail}` };
 }
 
+const PRESET_NAMES = Object.keys(PRESETS);
+const PROFILE_NAMES = Object.keys(PROFILES);
+
 // ── Tool 1: detect_gpu ──────────────────────────────────────────────
 server.registerTool(
   'detect_gpu',
   {
     title: 'Detect GPU Encoders',
-    description: 'Detect the best available hardware video encoder on this machine. Probes NVENC, VideoToolbox, AMF, VA-API, and QSV with a 1-frame validation encode and falls back to CPU (libx264) when no GPU encoder works. Use before rendering or grading to confirm hardware acceleration. Results are cached for 7 days in ~/.ffmpeg-render-pro/gpu-cache.json. Requires ffmpeg on PATH or FFMPEG_RENDER_PRO_FFMPEG.',
+    description: 'Detect the best available hardware video encoder on this machine and how many concurrent GPU encoding sessions it supports. Probes NVENC, VideoToolbox, AMF, VA-API, and QSV with a 1-frame validation encode and falls back to CPU (libx264). Results are cached for 7 days in ~/.ffmpeg-render-pro/gpu-cache.json.',
     inputSchema: {
-      force_mode: z.enum(['auto', 'cpu', 'gpu']).default('auto').describe('auto probes hardware then falls back to CPU (default). cpu skips probing and always returns libx264. gpu fails if no hardware encoder is found.'),
+      force_mode: z.enum(['auto', 'cpu', 'gpu']).default('auto').describe('auto probes hardware then falls back to CPU. cpu skips probing and returns libx264. gpu fails if no hardware encoder is found.'),
     },
     outputSchema: {
       h264: z.string().describe('Best available H.264 encoder name'),
       hevc: z.string().nullable().describe('Best available HEVC encoder name, or null'),
       isGpu: z.boolean().describe('True when a hardware encoder validated'),
+      maxSessions: z.number().int().describe('Safe concurrent GPU encoding sessions (0 on CPU-only)'),
       label: z.string().describe('Human-readable label of the selected encoder'),
       all: z.array(z.object({
         name: z.string(),
@@ -128,9 +128,6 @@ server.registerTool(
       })).describe('All validated encoders including the CPU fallback'),
       ffmpegVersion: z.string().describe('Detected ffmpeg version string'),
     },
-    // readOnlyHint stays true: the GPU probe cache file (~/.ffmpeg-render-pro/gpu-cache.json)
-    // is internal plumbing, not user-visible environment mutation, and flipping the hint
-    // would force approval prompts on a harmless probe.
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async ({ force_mode }) => {
@@ -147,6 +144,7 @@ server.registerTool(
         `  H.264 encoder: ${result.h264} (${result.label})`,
         `  HEVC encoder:  ${result.hevc || 'not available'}`,
         `  GPU available: ${result.isGpu ? 'YES' : 'NO (CPU fallback)'}`,
+        `  GPU sessions:  ${result.maxSessions || 0}`,
         `  All encoders:  ${result.all.map(e => e.name).join(', ')}`,
         `  ffmpeg version: ${ffmpeg.version}`,
       ].join('\n');
@@ -155,6 +153,7 @@ server.registerTool(
         h264: result.h264,
         hevc: result.hevc ?? null,
         isGpu: result.isGpu,
+        maxSessions: result.maxSessions || 0,
         label: result.label,
         all: result.all.map(e => ({ name: e.name, label: e.label, codec: e.codec })),
         ffmpegVersion: ffmpeg.version || 'unknown',
@@ -170,27 +169,27 @@ server.registerTool(
   'system_info',
   {
     title: 'Get Render System Capabilities',
-    description: 'Get render system capabilities: CPU cores, total and free RAM, the recommended parallel worker count for a target resolution, detected GPU encoder, segment and final codecs, and ffmpeg version. Use before render_video to choose a worker count or check whether this machine can handle a resolution. Requires ffmpeg on PATH or FFMPEG_RENDER_PRO_FFMPEG.',
+    description: 'Get render system capabilities: CPU cores, RAM, recommended parallel worker count for a resolution, detected GPU encoder, concurrent GPU sessions, and ffmpeg version.',
     inputSchema: {
-      width: z.number().int().min(1).max(7680).default(1920).describe('Target render width in pixels for the worker recommendation. Default 1920, max 7680.'),
-      height: z.number().int().min(1).max(4320).default(1080).describe('Target render height in pixels for the worker recommendation. Default 1080, max 4320.'),
+      width: z.number().int().min(1).max(7680).default(1920).describe('Target render width in pixels. Default 1920, max 7680.'),
+      height: z.number().int().min(1).max(4320).default(1080).describe('Target render height in pixels. Default 1080, max 4320.'),
     },
     outputSchema: {
-      platform: z.string().describe('Node platform string (win32, linux, darwin)'),
-      arch: z.string().describe('CPU architecture'),
-      cpuCores: z.number().int().describe('Logical CPU core count'),
-      totalRamMB: z.number().describe('Total RAM in MB'),
-      freeRamMB: z.number().describe('Free RAM in MB'),
-      ffmpegVersion: z.string().describe('Detected ffmpeg version string'),
-      gpuLabel: z.string().describe('Label of the detected GPU encoder or CPU fallback'),
-      isGpu: z.boolean().describe('True when a hardware encoder is available'),
-      workers: z.number().int().describe('Recommended parallel worker count for the target resolution'),
-      tier: z.string().describe('Resolution tier used for the recommendation (480p to 4k)'),
-      segmentCodec: z.string().describe('Codec used for parallel segment encoding'),
-      finalCodec: z.string().describe('Codec used for final single-file passes'),
+      platform: z.string(),
+      arch: z.string(),
+      cpuCores: z.number().int(),
+      totalRamMB: z.number(),
+      freeRamMB: z.number(),
+      ffmpegVersion: z.string(),
+      gpuLabel: z.string(),
+      isGpu: z.boolean(),
+      gpuMaxSessions: z.number().int(),
+      workers: z.number().int(),
+      threadsPerWorker: z.number().int(),
+      tier: z.string(),
+      segmentCodec: z.string(),
+      finalCodec: z.string(),
     },
-    // Same rationale as detect_gpu: the GPU cache file is internal plumbing,
-    // so readOnlyHint stays true.
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async ({ width, height }) => {
@@ -209,7 +208,7 @@ server.registerTool(
         `  CPU cores:     ${config.system.cpuCores}`,
         `  RAM:           ${config.system.totalRamMB}MB total, ${config.system.freeRamMB}MB free`,
         `  ffmpeg:        ${ffmpeg.version}`,
-        `  GPU encoder:   ${config.gpuLabel}`,
+        `  GPU encoder:   ${config.gpuLabel} (${config.gpuMaxSessions} concurrent sessions)`,
         `  Workers:       ${config.workers} (for ${config.tier} @ ${width}x${height})`,
         `  Segment codec: ${config.segmentCodec}`,
         `  Final codec:   ${config.finalCodec}`,
@@ -224,7 +223,9 @@ server.registerTool(
         ffmpegVersion: ffmpeg.version || 'unknown',
         gpuLabel: config.gpuLabel,
         isGpu: config.isGpu,
+        gpuMaxSessions: config.gpuMaxSessions,
         workers: config.workers,
+        threadsPerWorker: config.threadsPerWorker,
         tier: config.tier,
         segmentCodec: config.segmentCodec,
         finalCodec: config.finalCodec,
@@ -235,40 +236,136 @@ server.registerTool(
   }
 );
 
-// ── Tool 3: render_video ────────────────────────────────────────────
+// ── Tool 3: probe_video ─────────────────────────────────────────────
+server.registerTool(
+  'probe_video',
+  {
+    title: 'Probe Video or Audio File',
+    description: 'Inspect a local video or audio file with ffprobe and return its duration, size, video codec/resolution/fps/pixel format/color space, audio stream info, and MP4 faststart status. Read-only.',
+    inputSchema: {
+      file_path: z.string().describe('Path to the media file to inspect.'),
+      count_frames: z.boolean().default(false).describe('Decode packets for exact frame count (slower on long files). Default false.'),
+    },
+    outputSchema: {
+      path: z.string(),
+      duration: z.number(),
+      size: z.number(),
+      faststart: z.boolean().nullable(),
+      video: z.object({
+        codec: z.string().nullable(),
+        width: z.number(),
+        height: z.number(),
+        fps: z.number().nullable(),
+        pixFmt: z.string().nullable(),
+        frames: z.number(),
+        colorSpace: z.string().nullable(),
+      }).nullable(),
+      audio: z.object({
+        codec: z.string().nullable(),
+        sampleRate: z.number(),
+        channels: z.number(),
+      }).nullable(),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  async ({ file_path, count_frames }) => {
+    try {
+      const gate = ffmpegGate();
+      if (gate) return gate;
+      const resolved = path.resolve(file_path);
+      if (!fs.existsSync(resolved)) return errorResult(`Error: File not found: ${resolved}`);
+
+      const info = await probeMedia(resolved, { countFrames: count_frames });
+      const faststart = path.extname(resolved).toLowerCase() === '.mp4' ? isFaststart(resolved) : null;
+
+      const lines = [
+        `Media Probe: ${resolved}`,
+        `  Duration: ${info.duration.toFixed(2)}s | Size: ${(info.size / 1048576).toFixed(2)} MB`,
+      ];
+      if (info.video) {
+        lines.push(`  Video:    ${info.video.codec} ${info.video.width}x${info.video.height} @ ${info.video.fps ? info.video.fps.toFixed(2) : '?'}fps (${info.video.pixFmt || '?'})`);
+      }
+      if (info.audio) {
+        lines.push(`  Audio:    ${info.audio.codec} ${info.audio.channels}ch @ ${info.audio.sampleRate}Hz`);
+      }
+      if (faststart !== null) lines.push(`  Faststart: ${faststart ? 'yes' : 'no'}`);
+
+      return okResult(lines.join('\n'), {
+        path: resolved,
+        duration: info.duration,
+        size: info.size,
+        faststart,
+        video: info.video ? {
+          codec: info.video.codec,
+          width: info.video.width,
+          height: info.video.height,
+          fps: info.video.fps,
+          pixFmt: info.video.pixFmt,
+          frames: info.video.frames,
+          colorSpace: info.video.colorSpace,
+        } : null,
+        audio: info.audio ? {
+          codec: info.audio.codec,
+          sampleRate: info.audio.sampleRate,
+          channels: info.audio.channels,
+        } : null,
+      });
+    } catch (error) {
+      return errorResult(`Probe error: ${error.message}`);
+    }
+  }
+);
+
+// ── Tool 4: render_video ────────────────────────────────────────────
 server.registerTool(
   'render_video',
   {
     title: 'Render Video (Parallel Workers)',
-    description: 'Render a video by running a frame-generating worker script across parallel worker threads. Splits the frame range across N workers, encodes one MP4 segment per worker, then joins segments with stream copy. Prerequisites: ffmpeg installed, plus a worker script implementing the ffmpeg-render-pro worker contract; call get_worker_template first if you need to author a worker, or use its templatePath for a ready-made test scene. Side effects: overwrites output_path if it already exists and writes dashboard files under <output dir>/preview. Long renders emit MCP progress notifications when the client supplies a progressToken (enable resetTimeoutOnProgress for renders longer than the client request timeout; per-frame progress detail requires dashboard true, the default). Client cancellation stops all workers and removes temp files. Note: this tool defaults to 30 fps; the CLI defaults to 60.',
+    description: 'Render a video from code by running a frame-generating worker script across parallel worker threads, encoding one MP4 segment per worker, and joining segments with stream copy. Call get_worker_template first to author a worker, or pass its starterPath/templatePath directly. Supports delivery profiles (yt-short, yt-ambient, etc.), quality tuning, and parallel GPU encoding (use_gpu). Note: this tool defaults to 30 fps; the CLI defaults to 60.',
     inputSchema: {
-      worker_script: z.string().describe('Absolute path to the worker .js file that generates frames. Must implement the contract returned by get_worker_template.'),
-      output_path: z.string().describe('Output video file path. Overwritten if it already exists.'),
-      width: z.number().int().min(1).max(7680).default(1920).describe('Frame width in pixels. Must be even (yuv420p). Default 1920, max 7680.'),
-      height: z.number().int().min(1).max(4320).default(1080).describe('Frame height in pixels. Must be even (yuv420p). Default 1080, max 4320.'),
-      fps: z.number().min(1).max(240).default(30).describe('Framerate in frames per second, 1-240. Default 30 for this tool (CLI default is 60).'),
+      worker_script: z.string().describe('Absolute path to the worker .js file.'),
+      output_path: z.string().describe('Output video file path. Overwritten if it exists.'),
+      profile: z.enum(PROFILE_NAMES).optional().describe(`Optional delivery profile (${PROFILE_NAMES.join(', ')}). Explicit width/height/fps/crf override it.`),
+      width: z.number().int().min(1).max(7680).optional().describe('Frame width in pixels (even). Default 1920.'),
+      height: z.number().int().min(1).max(4320).optional().describe('Frame height in pixels (even). Default 1080.'),
+      fps: z.number().min(1).max(240).optional().describe('Framerate (1-240). Default 30.'),
       duration: z.number().positive().describe('Video duration in seconds. Required.'),
-      workers: z.number().int().min(1).optional().describe('Exact worker thread count, overriding auto-detection. Omit to auto-detect from CPU/RAM.'),
-      seed: z.number().int().default(42).describe('RNG seed passed to workers for deterministic output. Default 42.'),
-      title: z.string().default('Render').describe('Title shown in the dashboard. Default "Render".'),
-      dashboard: z.boolean().default(true).describe('Serve the live HTML progress dashboard and write preview JSON files. Default true.'),
-      auto_open: z.boolean().default(true).describe('Open the dashboard in a browser. Default true; set false for headless or server use.'),
-      max_workers: z.number().int().min(1).optional().describe('Cap for the auto-detected worker count. Ignored when workers is set. Default 8.'),
-      dashboard_port: z.number().int().min(1).max(65535).optional().describe('Dashboard starting port, 1-65535. Default 8080; increments if occupied.'),
-      linger_ms: z.number().int().min(0).optional().describe('How long the dashboard stays up after completion, in milliseconds. Default 30000; 0 stops it immediately.'),
+      workers: z.number().int().min(1).optional().describe('Exact worker thread count. Omit to auto-detect.'),
+      seed: z.number().int().default(42).describe('RNG seed for deterministic output. Default 42.'),
+      title: z.string().default('Render').describe('Title shown in the dashboard.'),
+      codec: z.string().optional().describe('Explicit encoder override (e.g. libx264, h264_nvenc).'),
+      use_gpu: z.boolean().default(false).describe('Use detected GPU encoder for parallel segments. Default false (CPU libx264 for deterministic output).'),
+      crf: z.number().int().min(0).max(51).optional().describe('CPU quality 0-51 (lower is better).'),
+      cq: z.number().int().min(0).max(51).optional().describe('GPU quality 0-51 (lower is better).'),
+      encoder_preset: z.string().optional().describe('Encoder speed preset (e.g. fast, medium, p4, p5).'),
+      dashboard: z.boolean().default(true).describe('Serve live HTML dashboard and write preview JSON. Default true.'),
+      auto_open: z.boolean().default(true).describe('Auto-open dashboard in browser. Default true; set false for headless use.'),
+      max_workers: z.number().int().min(1).optional().describe('Cap for auto-detected worker count. Default 8.'),
+      dashboard_port: z.number().int().min(1).max(65535).optional().describe('Dashboard starting port. Default 8080.'),
+      linger_ms: z.number().int().min(0).optional().describe('Dashboard linger ms after completion. Default 30000; 0 stops immediately.'),
     },
     outputSchema: {
-      outputPath: z.string().describe('Absolute path of the rendered video file'),
-      totalFrames: z.number().int().describe('Total frames rendered'),
-      elapsedSeconds: z.number().describe('Wall-clock render time in seconds'),
-      avgFps: z.number().describe('Average frames encoded per second across the whole render'),
+      outputPath: z.string(),
+      totalFrames: z.number().int(),
+      elapsedSeconds: z.number(),
+      avgFps: z.number(),
+      codec: z.string(),
+      workers: z.number().int(),
     },
     annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
-  async ({ worker_script, output_path, width, height, fps, duration, workers, seed, title, dashboard, auto_open, max_workers, dashboard_port, linger_ms }, extra) => {
+  async ({
+    worker_script, output_path, profile, width, height, fps, duration, workers,
+    seed, title, codec, use_gpu, crf, cq, encoder_preset, dashboard, auto_open,
+    max_workers, dashboard_port, linger_ms,
+  }, extra) => {
     let progressTimer = null;
     try {
-      validateResolution(width, height);
+      const prof = profile ? getProfile(profile) : null;
+      const finalWidth = width ?? prof?.width ?? 1920;
+      const finalHeight = height ?? prof?.height ?? 1080;
+      const finalFps = fps ?? prof?.fps ?? 30;
+      validateResolution(finalWidth, finalHeight);
 
       const resolvedWorker = path.resolve(worker_script);
       const resolvedOutput = path.resolve(output_path);
@@ -277,11 +374,6 @@ server.registerTool(
         return errorResult(`Error: Worker script not found: ${resolvedWorker}. Call get_worker_template for the contract and a bundled reference worker path.`);
       }
 
-      // MCP progress notifications: only when the client asked for them by
-      // sending a progressToken. A 2s poll of the ProgressTracker's dashboard
-      // JSON (preview/global.json + worker-N.json) feeds pct/phase to the
-      // client; an immediate 0% and a final 100% bracket the render so even
-      // sub-2s renders emit at least one frame of progress.
       const progressToken = extra?._meta?.progressToken;
       const sendProgress = (progress, message) => {
         if (progressToken === undefined || !extra?.sendNotification) return Promise.resolve();
@@ -298,27 +390,30 @@ server.registerTool(
           const snap = readRenderProgress(previewDir);
           if (snap) void sendProgress(snap.pct, snap.message);
         }, 2000);
-        // Never hold the server's event loop open for the poller.
         if (typeof progressTimer.unref === 'function') progressTimer.unref();
       }
 
       const result = await renderParallel({
         workerScript: resolvedWorker,
         outputPath: resolvedOutput,
-        width, height, fps, duration,
+        width: finalWidth,
+        height: finalHeight,
+        fps: finalFps,
+        duration,
         workerCount: workers,
         maxWorkers: max_workers,
         seed,
         title,
+        codec,
+        useGpu: use_gpu,
+        crf: crf ?? prof?.crf,
+        cq: cq ?? prof?.cq,
+        encoderPreset: encoder_preset,
         dashboard,
         autoOpen: auto_open,
         dashboardPort: dashboard_port,
         dashboardLingerMs: linger_ms,
-        // stdout is the MCP protocol channel: status goes to stderr, the
-        // ANSI terminal ticker is disabled, dashboard JSON still written.
         quiet: true,
-        // Client-side cancellation (notifications/cancelled or timeout)
-        // aborts the render: workers stopped, temp files removed.
         signal: extra?.signal,
       });
 
@@ -331,6 +426,7 @@ server.registerTool(
         `Render Complete:`,
         `  Output:       ${result.outputPath}`,
         `  Total frames: ${result.totalFrames.toLocaleString()}`,
+        `  Encoder:      ${result.codec} (${result.workers} workers)`,
         `  Render time:  ${elapsedSeconds.toFixed(1)}s`,
         `  Average FPS:  ${avgFps.toFixed(1)}`,
       ].join('\n');
@@ -340,10 +436,12 @@ server.registerTool(
         totalFrames: result.totalFrames,
         elapsedSeconds,
         avgFps,
+        codec: result.codec,
+        workers: result.workers,
       });
     } catch (error) {
       if (error && error.name === 'AbortError') {
-        return errorResult('Render cancelled: the client aborted the request. All workers were stopped and temp files removed. No output file was produced.');
+        return errorResult('Render cancelled: the client aborted the request. All workers were stopped and temp files removed.');
       }
       return errorResult(`Render error: ${error.message}`);
     } finally {
@@ -352,8 +450,295 @@ server.registerTool(
   }
 );
 
-// ── Tool 4: get_worker_template ─────────────────────────────────────
+// ── Tool 5: process_video ───────────────────────────────────────────
+server.registerTool(
+  'process_video',
+  {
+    title: 'Process Video (Parallel Filters / Timelapse / Optical Flow)',
+    description: 'Process an existing video in parallel across multiple ffmpeg workers with optional pre-scaling/crop, speed or target-duration timelapse, optical-flow minterpolate (with seam-free overlap trimming), .cube LUTs, color presets, GPU encoding, and live progress. Ideal for turning source clips into 60s vertical Shorts or smooth timelapses.',
+    inputSchema: {
+      input_path: z.string().describe('Source video path.'),
+      output_path: z.string().describe('Output MP4 path. Overwritten if it exists.'),
+      profile: z.enum(PROFILE_NAMES).optional().describe(`Delivery profile (${PROFILE_NAMES.join(', ')}).`),
+      start: z.number().min(0).default(0).describe('Source start time in seconds. Default 0.'),
+      duration: z.number().positive().optional().describe('Source duration in seconds to read.'),
+      target_duration: z.number().positive().optional().describe('Stretch/compress output to this exact duration in seconds (auto-computes speed).'),
+      speed: z.number().positive().optional().describe('Playback speed multiplier (0.5 = 2x slower, 2 = 2x faster).'),
+      width: z.number().int().min(2).max(7680).optional().describe('Target width (even).'),
+      height: z.number().int().min(2).max(4320).optional().describe('Target height (even).'),
+      fit: z.enum(['cover', 'contain', 'stretch']).default('cover').describe('Resize fit mode. Default cover.'),
+      fps: z.number().min(1).max(240).optional().describe('Target fps.'),
+      interpolate: z.enum(['none', 'mci', 'blend']).default('none').describe('Frame interpolation: none, mci (optical flow), or blend (fast).'),
+      preset: z.enum(PRESET_NAMES).optional().describe('Optional color grade preset.'),
+      lut_path: z.string().optional().describe('Optional .cube LUT file path.'),
+      pre_filter: z.string().optional().describe('Optional ffmpeg filter applied before scaling/interpolation.'),
+      filter: z.string().optional().describe('Optional ffmpeg filter applied after interpolation.'),
+      codec: z.string().default('auto').describe('Encoder name or "auto" (uses GPU when available).'),
+      use_gpu: z.boolean().default(true).describe('Allow GPU encoding when codec is auto. Default true.'),
+      crf: z.number().int().min(0).max(51).optional(),
+      cq: z.number().int().min(0).max(51).optional(),
+      workers: z.number().int().min(1).optional().describe('Parallel chunk worker count.'),
+      keep_audio: z.boolean().optional().describe('Keep source audio when speed is unchanged.'),
+      dashboard: z.boolean().default(false).describe('Serve live dashboard. Default false for MCP.'),
+      auto_open: z.boolean().default(false).describe('Auto-open browser dashboard. Default false for MCP.'),
+    },
+    outputSchema: {
+      outputPath: z.string(),
+      elapsedSeconds: z.number(),
+      workers: z.number().int(),
+      codec: z.string(),
+      width: z.number().int(),
+      height: z.number().int(),
+      fps: z.number(),
+      duration: z.number(),
+    },
+    annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  async (params, extra) => {
+    let progressTimer = null;
+    try {
+      const gate = ffmpegGate();
+      if (gate) return gate;
 
+      const prof = params.profile ? getProfile(params.profile) : null;
+      const resolvedInput = path.resolve(params.input_path);
+      const resolvedOutput = path.resolve(params.output_path);
+      if (!fs.existsSync(resolvedInput)) return errorResult(`Error: Input file not found: ${resolvedInput}`);
+
+      const progressToken = extra?._meta?.progressToken;
+      const sendProgress = (progress, message) => {
+        if (progressToken === undefined || !extra?.sendNotification) return Promise.resolve();
+        return extra.sendNotification({
+          method: 'notifications/progress',
+          params: { progressToken, progress, total: 100, message },
+        }).catch(() => {});
+      };
+
+      const enableDash = params.dashboard || progressToken !== undefined;
+      if (progressToken !== undefined) {
+        await sendProgress(0, 'starting parallel video processing');
+        const previewDir = path.join(path.dirname(resolvedOutput), 'preview');
+        progressTimer = setInterval(() => {
+          const snap = readRenderProgress(previewDir);
+          if (snap) void sendProgress(snap.pct, snap.message);
+        }, 2000);
+        if (typeof progressTimer.unref === 'function') progressTimer.unref();
+      }
+
+      const res = await processVideo({
+        inputPath: resolvedInput,
+        outputPath: resolvedOutput,
+        start: params.start,
+        duration: params.duration,
+        targetDuration: params.target_duration,
+        speed: params.speed,
+        width: params.width ?? prof?.width,
+        height: params.height ?? prof?.height,
+        fit: params.fit,
+        fps: params.fps ?? prof?.fps,
+        interpolate: params.interpolate === 'none' ? false : params.interpolate,
+        preset: params.preset,
+        lutPath: params.lut_path ? path.resolve(params.lut_path) : undefined,
+        preFilter: params.pre_filter,
+        filter: params.filter,
+        codec: params.codec,
+        useGpu: params.use_gpu,
+        crf: params.crf ?? prof?.crf ?? 18,
+        cq: params.cq ?? params.crf ?? prof?.cq ?? 18,
+        workers: params.workers,
+        keepAudio: params.keep_audio,
+        dashboard: enableDash,
+        autoOpen: params.auto_open,
+        dashboardLingerMs: 0,
+        quiet: true,
+        signal: extra?.signal,
+      });
+
+      if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+      await sendProgress(100, `complete in ${res.elapsed.toFixed(1)}s`);
+
+      const text = [
+        `Video Processing Complete:`,
+        `  Output:   ${res.outputPath}`,
+        `  Format:   ${res.width}x${res.height} @ ${res.fps}fps (${res.duration.toFixed(1)}s)`,
+        `  Encoder:  ${res.codec} (${res.workers} workers)`,
+        `  Elapsed:  ${res.elapsed.toFixed(1)}s`,
+      ].join('\n');
+
+      return okResult(text, {
+        outputPath: res.outputPath,
+        elapsedSeconds: res.elapsed,
+        workers: res.workers,
+        codec: res.codec,
+        width: res.width,
+        height: res.height,
+        fps: res.fps,
+        duration: res.duration,
+      });
+    } catch (error) {
+      return errorResult(`Process error: ${error.message}`);
+    } finally {
+      if (progressTimer) clearInterval(progressTimer);
+    }
+  }
+);
+
+// ── Tool 6: render_sequence ─────────────────────────────────────────
+server.registerTool(
+  'render_sequence',
+  {
+    title: 'Render Image Sequence to MP4',
+    description: 'Turn a directory or ordered list of images into an MP4 with BT.709 color accuracy, optional .cube LUT, color preset, per-frame captions, and optional target filesize CRF search.',
+    inputSchema: {
+      input_dir: z.string().optional().describe('Directory of images (natural-sorted). Provide input_dir or files.'),
+      files: z.array(z.string()).optional().describe('Explicit ordered list of image file paths.'),
+      output_path: z.string().describe('Output MP4 path.'),
+      profile: z.enum(PROFILE_NAMES).optional(),
+      fps: z.number().min(1).max(240).optional().describe('Framerate. Default 30.'),
+      width: z.number().int().min(2).max(7680).optional(),
+      height: z.number().int().min(2).max(4320).optional(),
+      fit: z.enum(['cover', 'contain', 'stretch']).default('contain'),
+      preset: z.enum(PRESET_NAMES).optional(),
+      lut_path: z.string().optional(),
+      labels: z.array(z.string()).optional().describe('Optional per-frame text labels stamped onto each frame.'),
+      font_file: z.string().optional().describe('TTF/OTF font path for labels (auto-detected if omitted).'),
+      codec: z.string().default('auto'),
+      crf: z.number().int().min(0).max(51).optional(),
+      max_mb: z.number().positive().optional().describe('Optional target maximum file size in MB (auto-tunes CRF).'),
+      min_mb: z.number().min(0).optional().describe('Optional target minimum file size in MB when max_mb is set.'),
+    },
+    outputSchema: {
+      outputPath: z.string(),
+      frames: z.number().int(),
+      fps: z.number(),
+      duration: z.number(),
+      bytes: z.number(),
+      crf: z.number(),
+      codec: z.string(),
+      faststart: z.boolean(),
+    },
+    annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  async (params) => {
+    try {
+      const gate = ffmpegGate();
+      if (gate) return gate;
+      const prof = params.profile ? getProfile(params.profile) : null;
+      const targetBytes = params.max_mb
+        ? { min: (params.min_mb || 0) * 1024 * 1024, max: params.max_mb * 1024 * 1024 }
+        : undefined;
+
+      const res = await renderSequence({
+        inputDir: params.input_dir ? path.resolve(params.input_dir) : undefined,
+        files: params.files ? params.files.map((f) => path.resolve(f)) : undefined,
+        outputPath: path.resolve(params.output_path),
+        fps: params.fps ?? prof?.fps ?? 30,
+        width: params.width ?? prof?.width,
+        height: params.height ?? prof?.height,
+        fit: params.fit,
+        preset: params.preset,
+        lutPath: params.lut_path ? path.resolve(params.lut_path) : undefined,
+        labels: params.labels,
+        fontFile: params.font_file ? path.resolve(params.font_file) : undefined,
+        codec: params.codec,
+        crf: params.crf ?? prof?.crf ?? 20,
+        cq: params.crf ?? prof?.cq ?? 20,
+        targetBytes,
+      });
+
+      const text = [
+        `Image Sequence Complete:`,
+        `  Output:   ${res.outputPath}`,
+        `  Frames:   ${res.frames} @ ${res.fps}fps (${res.duration.toFixed(1)}s)`,
+        `  Size:     ${(res.bytes / 1048576).toFixed(2)} MB (${res.codec}, crf/cq ${res.crf})`,
+      ].join('\n');
+
+      return okResult(text, {
+        outputPath: res.outputPath,
+        frames: res.frames,
+        fps: res.fps,
+        duration: res.duration,
+        bytes: res.bytes,
+        crf: res.crf,
+        codec: res.codec,
+        faststart: res.faststart,
+      });
+    } catch (error) {
+      return errorResult(`Sequence error: ${error.message}`);
+    }
+  }
+);
+
+// ── Tool 7: build_loop ──────────────────────────────────────────────
+server.registerTool(
+  'build_loop',
+  {
+    title: 'Build Seamless Long-Form Loop',
+    description: 'Turn a video clip into a seamless long-form looped video (e.g. 1-hour or 8-hour ambient/sleep video). Crossfades the loop boundary once, then expands to target_duration via instant stream-copy concat.',
+    inputSchema: {
+      input_path: z.string().describe('Source video path.'),
+      output_path: z.string().describe('Output MP4 path.'),
+      target_duration: z.number().positive().describe('Target length in seconds (e.g. 3600 for 1h, 28800 for 8h).'),
+      crossfade: z.number().min(0).default(2).describe('Crossfade duration at the loop seam in seconds. Default 2.'),
+      transition: z.string().default('fade').describe('ffmpeg xfade transition name. Default fade.'),
+      codec: z.string().default('auto').describe('Encoder for the single loop master ("auto" uses GPU if available).'),
+      crf: z.number().int().min(0).max(51).default(19),
+      keep_audio: z.boolean().default(true),
+    },
+    outputSchema: {
+      outputPath: z.string(),
+      elapsedSeconds: z.number(),
+      targetDuration: z.number(),
+      actualDuration: z.number(),
+      loopCount: z.number().int(),
+      crossfade: z.number(),
+      codec: z.string(),
+    },
+    annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  async (params, extra) => {
+    try {
+      const gate = ffmpegGate();
+      if (gate) return gate;
+      const resolvedInput = path.resolve(params.input_path);
+      if (!fs.existsSync(resolvedInput)) return errorResult(`Error: Input file not found: ${resolvedInput}`);
+
+      const res = await buildLoop({
+        inputPath: resolvedInput,
+        outputPath: path.resolve(params.output_path),
+        targetDuration: params.target_duration,
+        crossfade: params.crossfade,
+        transition: params.transition,
+        codec: params.codec,
+        crf: params.crf,
+        cq: params.crf,
+        keepAudio: params.keep_audio,
+        signal: extra?.signal,
+      });
+
+      const text = [
+        `Seamless Loop Complete:`,
+        `  Output:   ${res.outputPath}`,
+        `  Duration: ${res.actualDuration.toFixed(1)}s (${res.loopCount}x seamless repeats, ${res.crossfade.toFixed(1)}s crossfade)`,
+        `  Encoder:  ${res.codec} (${res.elapsed.toFixed(1)}s)`,
+      ].join('\n');
+
+      return okResult(text, {
+        outputPath: res.outputPath,
+        elapsedSeconds: res.elapsed,
+        targetDuration: res.targetDuration,
+        actualDuration: res.actualDuration,
+        loopCount: res.loopCount,
+        crossfade: res.crossfade,
+        codec: res.codec,
+      });
+    } catch (error) {
+      return errorResult(`Loop error: ${error.message}`);
+    }
+  }
+);
+
+// ── Tool 8: get_worker_template ─────────────────────────────────────
 const WORKER_DATA_FIELDS = {
   width: 'Frame width in pixels',
   height: 'Frame height in pixels',
@@ -394,19 +779,19 @@ server.registerTool(
   'get_worker_template',
   {
     title: 'Get Worker Script Template',
-    description: 'Get the worker script contract required by render_video, plus the full source of the bundled starter worker (a small file where only renderFrame() needs editing) and the path of the larger reference worker. Use this before authoring a custom worker: copy starterSource to a new file, replace renderFrame(), and pass that file as worker_script. Either templatePath (test scene) or starterPath (gradient) can be passed directly as render_video\'s worker_script to render without writing code. Read-only: returns documentation and source text, touches nothing.',
+    description: 'Get the worker script contract required by render_video, plus the full source of the bundled starter worker (only renderFrame() needs editing) and the larger reference worker. Read-only.',
     inputSchema: {},
     outputSchema: {
-      workerData: z.record(z.string()).describe('Fields injected into the worker via worker_threads workerData, mapped to their meaning'),
+      workerData: z.record(z.string(), z.string()),
       messages: z.array(z.object({
         type: z.string(),
-        fields: z.record(z.string()),
+        fields: z.record(z.string(), z.string()),
         when: z.string(),
-      })).describe('Messages the worker must post to parentPort, their fields, and when to send them'),
-      starterPath: z.string().describe('Absolute path of the bundled starter worker (edit renderFrame only); usable directly as render_video worker_script'),
-      starterSource: z.string().describe('Full source code of the starter worker; copy it, replace renderFrame(), save as your worker_script'),
-      templatePath: z.string().describe('Absolute path of the bundled reference worker (particle test scene); usable directly as render_video worker_script'),
-      templateSource: z.string().describe('Full source code of the bundled reference worker'),
+      })),
+      starterPath: z.string(),
+      starterSource: z.string(),
+      templatePath: z.string(),
+      templateSource: z.string(),
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
@@ -420,15 +805,7 @@ server.registerTool(
       const contractLines = [
         'render_video worker contract',
         '',
-        'Fastest path: copy the starter worker source below to a new .js file, replace its',
-        'renderFrame(frameNum, buffer) function with your own pixels, and pass that file as',
-        'render_video worker_script. The plumbing (ffmpeg pipe, progress, done/error) is done.',
-        '',
-        'The worker script runs as a Node worker_thread. It must:',
-        '  1. Read its assignment from workerData (fields below).',
-        '  2. Render frames [startFrame, endFrame) and encode them into an MP4 at segmentPath',
-        '     (both bundled workers pipe raw BGRA frames to an ffmpeg child process).',
-        '  3. Post progress/done/error messages to parentPort (shapes below).',
+        'Copy starter-worker.js below to a new .js file, replace renderFrame(frameNum, buffer), and pass that file as render_video worker_script.',
         '',
         'workerData fields injected by the renderer:',
         ...Object.entries(WORKER_DATA_FIELDS).map(([k, v]) => `  ${k}: ${v}`),
@@ -436,14 +813,8 @@ server.registerTool(
         'Messages the worker posts via parentPort.postMessage:',
         ...WORKER_MESSAGES.map(m => `  { type: '${m.type}', ${Object.keys(m.fields).join(', ')} } - ${m.when}`),
         '',
-        'Notes:',
-        '  - Segments from all workers are stream-copy concatenated, so every worker must',
-        '    encode with identical codec, resolution, framerate, and pixel format.',
-        '  - Library callers can pass extra workerData keys via renderParallel({ workerData });',
-        '    the reference worker honors workerData.codecArgs to override encoder args.',
-        '',
-        `Starter worker (edit renderFrame only): ${starterPath}`,
-        `Reference worker (particle test scene): ${templatePath}`,
+        `Starter worker: ${starterPath}`,
+        `Reference worker: ${templatePath}`,
         '',
         '--- starter-worker.js source ---',
         starterSource,
@@ -466,43 +837,46 @@ server.registerTool(
   }
 );
 
-// ── Tool 5: color_grade ─────────────────────────────────────────────
+// ── Tool 9: color_grade ─────────────────────────────────────────────
 server.registerTool(
   'color_grade',
   {
     title: 'Color Grade Video',
-    description: `Apply a color grade to a video file and write the result to a new file. Provide either a built-in preset (${Object.keys(PRESETS).join(', ')}) or a custom ffmpeg -vf filter string (filter overrides preset). Re-encodes the video stream with the chosen codec; audio is stripped unless keep_audio is true. Prerequisite: ffmpeg installed. Side effect: overwrites output_path if it already exists.`,
+    description: `Apply a color grade preset (${PRESET_NAMES.join(', ')}), a .cube LUT (1D or 3D), or a custom ffmpeg -vf filter string to a video file. Tags output BT.709. Audio is stripped unless keep_audio is true.`,
     inputSchema: {
-      input_path: z.string().describe('Input video file path. Must exist.'),
-      output_path: z.string().describe('Output video file path. Overwritten if it already exists.'),
-      preset: z.enum(['noir', 'warm', 'cool', 'cinematic', 'vintage']).optional().describe('Built-in color grade preset'),
-      filter: z.string().optional().describe('Custom ffmpeg -vf filter string. Overrides preset when both are given.'),
-      codec: z.string().default('libx264').describe('Video encoder for the output. Default libx264.'),
-      crf: z.number().int().min(0).max(51).optional().describe('CRF/CQ quality, 0-51. Lower is higher quality. Default 18.'),
-      keep_audio: z.boolean().default(false).describe('Stream-copy the input audio track instead of stripping it. Default false (audio stripped).'),
+      input_path: z.string().describe('Input video file path.'),
+      output_path: z.string().describe('Output video file path.'),
+      preset: z.enum(PRESET_NAMES).optional().describe('Built-in color grade preset.'),
+      lut_path: z.string().optional().describe('Optional path to a .cube LUT file (1D or 3D).'),
+      filter: z.string().optional().describe('Custom ffmpeg -vf filter string.'),
+      codec: z.string().default('libx264').describe('Video encoder for output. Default libx264.'),
+      crf: z.number().int().min(0).max(51).optional().describe('CRF/CQ quality 0-51. Default 18.'),
+      keep_audio: z.boolean().default(false).describe('Stream-copy input audio track instead of stripping it.'),
     },
     outputSchema: {
-      inputPath: z.string().describe('Absolute input file path'),
-      outputPath: z.string().describe('Absolute output file path'),
-      preset: z.string().nullable().describe('Preset applied, or null when a custom filter was used'),
-      filter: z.string().nullable().describe('Custom filter applied, or null when a preset was used'),
-      codec: z.string().describe('Encoder used for the output'),
-      crf: z.number().int().describe('CRF/CQ quality value applied'),
-      audioKept: z.boolean().describe('True when the input audio track was stream-copied into the output'),
+      inputPath: z.string(),
+      outputPath: z.string(),
+      preset: z.string().nullable(),
+      lutPath: z.string().nullable(),
+      filter: z.string().nullable(),
+      codec: z.string(),
+      crf: z.number().int(),
+      audioKept: z.boolean(),
     },
     annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
-  async ({ input_path, output_path, preset, filter, codec, crf, keep_audio }) => {
+  async ({ input_path, output_path, preset, lut_path, filter, codec, crf, keep_audio }) => {
     try {
       const gate = ffmpegGate();
       if (gate) return gate;
 
-      if (!preset && !filter) {
-        return errorResult(`Error: Provide either a preset (${Object.keys(PRESETS).join(', ')}) or a custom filter string.`);
+      if (!preset && !filter && !lut_path) {
+        return errorResult(`Error: Provide a preset (${PRESET_NAMES.join(', ')}), lut_path, or a custom filter string.`);
       }
 
       const resolvedInput = path.resolve(input_path);
       const resolvedOutput = path.resolve(output_path);
+      const resolvedLut = lut_path ? path.resolve(lut_path) : null;
 
       if (!fs.existsSync(resolvedInput)) {
         return errorResult(`Error: Input file not found: ${resolvedInput}`);
@@ -512,6 +886,7 @@ server.registerTool(
         inputPath: resolvedInput,
         outputPath: resolvedOutput,
         preset,
+        lutPath: resolvedLut || undefined,
         filter,
         codec,
         crf,
@@ -524,7 +899,7 @@ server.registerTool(
         `Color Grade Complete:`,
         `  Input:  ${resolvedInput}`,
         `  Output: ${resolvedOutput}`,
-        `  ${filter ? `Filter: ${filter}` : `Preset: ${preset}`}`,
+        `  ${filter ? `Filter: ${filter}` : (preset ? `Preset: ${preset}` : `LUT: ${resolvedLut}`)}`,
         `  Codec:  ${codec} (crf ${appliedCrf})`,
         `  Audio:  ${keep_audio ? 'kept (stream copy)' : 'stripped'}`,
       ].join('\n');
@@ -533,6 +908,7 @@ server.registerTool(
         inputPath: resolvedInput,
         outputPath: resolvedOutput,
         preset: filter ? null : (preset ?? null),
+        lutPath: resolvedLut,
         filter: filter ?? null,
         codec,
         crf: appliedCrf,
@@ -544,31 +920,35 @@ server.registerTool(
   }
 );
 
-// ── Tool 6: merge_audio ─────────────────────────────────────────────
+// ── Tool 10: merge_audio ────────────────────────────────────────────
 server.registerTool(
   'merge_audio',
   {
     title: 'Merge Audio into Video',
-    description: 'Combine a video file and an audio file into one output file. The video stream is copied without re-encoding; audio is encoded to AAC at the given bitrate. Loops audio shorter than the video when loop is true, and can apply loudness normalization (ffmpeg loudnorm) for YouTube-style targets. Prerequisite: ffmpeg installed. Side effect: overwrites output_path if it already exists.',
+    description: 'Combine a video file and an audio file. Video is stream-copied (no re-encode); audio encodes to AAC. Supports looping short audio, YouTube loudness targets (shorts -14 LUFS, ambient -22 LUFS, sleep -24 LUFS), 2-pass linear loudnorm, and fade-in/out.',
     inputSchema: {
-      video_path: z.string().describe('Input video file path. Must exist.'),
-      audio_path: z.string().describe('Input audio file path. Must exist.'),
-      output_path: z.string().describe('Output file path. Overwritten if it already exists.'),
-      bitrate: z.number().int().min(8).max(1024).default(320).describe('Audio bitrate in kbps, 8-1024. Default 320.'),
-      loop: z.boolean().default(true).describe('Loop the audio if it is shorter than the video. Default true.'),
-      normalize: z.boolean().default(false).describe('Apply loudness normalization (loudnorm I=-22 TP=-2 LRA=7). Default false.'),
+      video_path: z.string().describe('Input video file path.'),
+      audio_path: z.string().describe('Input audio file path.'),
+      output_path: z.string().describe('Output file path.'),
+      bitrate: z.number().int().min(8).max(1024).default(320).describe('Audio bitrate in kbps. Default 320.'),
+      loop: z.boolean().default(true).describe('Loop audio if shorter than video. Default true.'),
+      normalize: z.boolean().default(false).describe('Apply loudness normalization. Default false.'),
+      loudness_target: z.union([z.enum(['shorts', 'ambient', 'youtube', 'sleep']), z.number()]).default('ambient').describe('Target LUFS preset or number.'),
+      two_pass: z.boolean().default(false).describe('Use two-pass linear loudnorm (prevents pumping on ambient audio).'),
+      fade_in: z.number().min(0).default(0).describe('Fade-in duration in seconds.'),
+      fade_out: z.number().min(0).default(0).describe('Fade-out duration in seconds.'),
     },
     outputSchema: {
-      videoPath: z.string().describe('Absolute input video path'),
-      audioPath: z.string().describe('Absolute input audio path'),
-      outputPath: z.string().describe('Absolute output file path'),
-      bitrateKbps: z.number().int().describe('Audio bitrate applied, in kbps'),
-      looped: z.boolean().describe('True when audio looping was enabled'),
-      normalized: z.boolean().describe('True when loudness normalization was applied'),
+      videoPath: z.string(),
+      audioPath: z.string(),
+      outputPath: z.string(),
+      bitrateKbps: z.number().int(),
+      looped: z.boolean(),
+      normalized: z.boolean(),
     },
     annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
-  async ({ video_path, audio_path, output_path, bitrate, loop, normalize }) => {
+  async ({ video_path, audio_path, output_path, bitrate, loop, normalize, loudness_target, two_pass, fade_in, fade_out }) => {
     try {
       const gate = ffmpegGate();
       if (gate) return gate;
@@ -577,12 +957,8 @@ server.registerTool(
       const resolvedAudio = path.resolve(audio_path);
       const resolvedOutput = path.resolve(output_path);
 
-      if (!fs.existsSync(resolvedVideo)) {
-        return errorResult(`Error: Video file not found: ${resolvedVideo}`);
-      }
-      if (!fs.existsSync(resolvedAudio)) {
-        return errorResult(`Error: Audio file not found: ${resolvedAudio}`);
-      }
+      if (!fs.existsSync(resolvedVideo)) return errorResult(`Error: Video file not found: ${resolvedVideo}`);
+      if (!fs.existsSync(resolvedAudio)) return errorResult(`Error: Audio file not found: ${resolvedAudio}`);
 
       await mergeAudio({
         videoPath: resolvedVideo,
@@ -591,6 +967,10 @@ server.registerTool(
         bitrate,
         loop,
         normalize,
+        loudnessTarget: loudness_target,
+        twoPass: two_pass,
+        fadeIn: fade_in,
+        fadeOut: fade_out,
       });
 
       const text = [
@@ -600,7 +980,7 @@ server.registerTool(
         `  Output:    ${resolvedOutput}`,
         `  Bitrate:   ${bitrate}kbps`,
         `  Loop:      ${loop}`,
-        `  Normalize: ${normalize}`,
+        `  Normalize: ${normalize}${normalize ? ` (${loudness_target}${two_pass ? ', 2-pass' : ''})` : ''}`,
       ].join('\n');
 
       return okResult(text, {
@@ -617,21 +997,111 @@ server.registerTool(
   }
 );
 
-// ── Tool 7: concat_videos ───────────────────────────────────────────
+// ── Tool 11: mix_audio ──────────────────────────────────────────────
+server.registerTool(
+  'mix_audio',
+  {
+    title: 'Mix Multi-Layer Ambient Audio',
+    description: 'Mix continuous audio layers (main bed + background atmosphere) and sparse timed one-shot accents with amix normalize=0 (no auto-crushing), alimiter peak protection, and YouTube loudness targets. Optionally muxes straight onto a video without re-encoding video.',
+    inputSchema: {
+      output_path: z.string().describe('Output audio (.mp3/.wav/.m4a) or MP4 path (when video_path is provided).'),
+      video_path: z.string().optional().describe('Optional video to mux onto with stream-copied video.'),
+      duration: z.number().positive().optional().describe('Target duration in seconds (auto-probed from video_path if omitted).'),
+      layers: z.array(z.object({
+        path: z.string(),
+        volume: z.number().min(0).max(5).default(1.0),
+        loop: z.boolean().default(true),
+        fade_in: z.number().min(0).default(0),
+        fade_out: z.number().min(0).default(0),
+      })).min(1).describe('Continuous bed layers (e.g. main 1.0, background 0.45).'),
+      accents: z.array(z.object({
+        path: z.string(),
+        at: z.number().min(0).describe('Timestamp in seconds where this accent starts.'),
+        volume: z.number().min(0).max(5).default(0.16),
+        fade_in: z.number().min(0).default(0.3),
+        fade_out: z.number().min(0).default(0.5),
+      })).default([]).describe('Optional sparse one-shot accents.'),
+      normalize: z.boolean().default(true),
+      loudness_target: z.union([z.enum(['shorts', 'ambient', 'youtube', 'sleep']), z.number()]).default('ambient'),
+      fade_in: z.number().min(0).default(0),
+      fade_out: z.number().min(0).default(0),
+      bitrate: z.number().int().min(64).max(1024).default(320),
+    },
+    outputSchema: {
+      outputPath: z.string(),
+      duration: z.number(),
+      layersCount: z.number().int(),
+      accentsCount: z.number().int(),
+      muxedVideo: z.boolean(),
+    },
+    annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  async (params) => {
+    try {
+      const gate = ffmpegGate();
+      if (gate) return gate;
+
+      const res = await mixAudio({
+        outputPath: path.resolve(params.output_path),
+        videoPath: params.video_path ? path.resolve(params.video_path) : undefined,
+        duration: params.duration,
+        layers: params.layers.map((l) => ({
+          path: path.resolve(l.path),
+          volume: l.volume,
+          loop: l.loop,
+          fadeIn: l.fade_in,
+          fadeOut: l.fade_out,
+        })),
+        accents: params.accents.map((a) => ({
+          path: path.resolve(a.path),
+          at: a.at,
+          volume: a.volume,
+          fadeIn: a.fade_in,
+          fadeOut: a.fade_out,
+        })),
+        normalize: params.normalize,
+        loudnessTarget: params.loudness_target,
+        fadeIn: params.fade_in,
+        fadeOut: params.fade_out,
+        bitrate: params.bitrate,
+      });
+
+      const text = [
+        `Audio Mix Complete:`,
+        `  Output:   ${res.outputPath}`,
+        `  Duration: ${res.duration.toFixed(1)}s`,
+        `  Layers:   ${res.layersCount} | Accents: ${res.accentsCount}`,
+        `  Video:    ${res.muxedVideo ? 'muxed (stream copy)' : 'audio-only'}`,
+      ].join('\n');
+
+      return okResult(text, {
+        outputPath: res.outputPath,
+        duration: res.duration,
+        layersCount: res.layersCount,
+        accentsCount: res.accentsCount,
+        muxedVideo: res.muxedVideo,
+      });
+    } catch (error) {
+      return errorResult(`Audio mix error: ${error.message}`);
+    }
+  }
+);
+
+// ── Tool 12: concat_videos ──────────────────────────────────────────
 server.registerTool(
   'concat_videos',
   {
     title: 'Concatenate Videos',
-    description: 'Join multiple video files into one with stream copy: no re-encoding, completes in seconds regardless of file size. All inputs must share the same codec, resolution, framerate, and pixel format. By default each input is probed with ffprobe and mismatches are rejected before ffmpeg runs, because ffmpeg itself accepts mismatched inputs and writes a silently corrupt file; set validate false to skip the probes for inputs known to be uniform. Prerequisite: ffmpeg installed. Side effect: overwrites output_path if it already exists.',
+    description: 'Join multiple video files into one with stream copy (no re-encode). Validates codec, resolution, framerate, and pixel format with ffprobe by default.',
     inputSchema: {
-      input_files: z.array(z.string()).min(1).describe('Video file paths to concatenate, in playback order. All must exist.'),
-      output_path: z.string().describe('Output file path. Overwritten if it already exists.'),
-      validate: z.boolean().default(true).describe('Probe every input with ffprobe and reject codec/resolution/framerate/pixel-format mismatches before concatenating. Default true. Skipped with a warning when ffprobe is not installed.'),
+      input_files: z.array(z.string()).min(1).describe('Video file paths to concatenate, in playback order.'),
+      output_path: z.string().describe('Output file path.'),
+      validate: z.boolean().default(true).describe('Probe every input with ffprobe before concatenating. Default true.'),
     },
     outputSchema: {
-      segments: z.array(z.string()).describe('Absolute paths of the concatenated inputs, in order'),
-      outputPath: z.string().describe('Absolute output file path'),
-      validated: z.boolean().describe('True when segment compatibility validation was requested'),
+      segments: z.array(z.string()),
+      outputPath: z.string(),
+      validated: z.boolean(),
     },
     annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
@@ -644,9 +1114,7 @@ server.registerTool(
       const resolvedOutput = path.resolve(output_path);
 
       for (const f of resolvedFiles) {
-        if (!fs.existsSync(f)) {
-          return errorResult(`Error: File not found: ${f}`);
-        }
+        if (!fs.existsSync(f)) return errorResult(`Error: File not found: ${f}`);
       }
 
       await concatSegments(resolvedFiles, resolvedOutput, { validate });

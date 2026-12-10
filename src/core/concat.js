@@ -1,8 +1,8 @@
 /**
  * Concat - Stream-copy segment concatenation (instant, no re-encode)
  *
- * Uses ffmpeg concat demuxer with -c copy. This is the ONLY correct way
- * to join MP4 segments. Never re-encode on concat.
+ * Uses ffmpeg concat demuxer with -c copy. Validates stream compatibility
+ * in parallel via ffprobe by default before joining.
  */
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
@@ -13,11 +13,6 @@ const { ffmpegBin, ffprobeBin } = require('./ffmpeg-bin');
 
 const STDERR_CAP = 8192;
 
-// Stream properties that must agree across every segment for -c copy concat
-// to produce a playable file. ffmpeg itself does not enforce this: it exits 0
-// and writes a container whose header describes only the first segment, so a
-// mismatch surfaces as silent corruption in the player, not as an error here.
-// Values are compared as strings (r_frame_rate arrives as e.g. "30/1").
 const STREAM_PROPS = [
   ['codec_name', 'codec'],
   ['width', 'width'],
@@ -26,12 +21,16 @@ const STREAM_PROPS = [
   ['pix_fmt', 'pixel format'],
 ];
 
-// Cached across calls so repeated concats don't re-spawn `ffprobe -version`.
+// Cached by resolved ffprobe binary path so FFMPEG_RENDER_PRO_FFPROBE changes
+// mid-process (e.g. inside a long-lived MCP server) take effect immediately.
+let ffprobeCheckedBin = null;
 let ffprobeAvailable = null;
 
 function hasFfprobe() {
-  if (ffprobeAvailable === null) {
-    ffprobeAvailable = spawnSync(ffprobeBin(), ['-version'], { timeout: 5000 }).status === 0;
+  const bin = ffprobeBin();
+  if (ffprobeAvailable === null || ffprobeCheckedBin !== bin) {
+    ffprobeCheckedBin = bin;
+    ffprobeAvailable = spawnSync(bin, ['-version'], { timeout: 5000 }).status === 0;
   }
   return ffprobeAvailable;
 }
@@ -79,9 +78,12 @@ function probeSegment(segmentPath) {
 
 /** Reject if any segment's stream properties differ from the first segment's. */
 async function validateStreamCompat(segmentPaths) {
-  const ref = await probeSegment(segmentPaths[0]);
-  for (let i = 1; i < segmentPaths.length; i++) {
-    const probe = await probeSegment(segmentPaths[i]);
+  // Probe all segments in parallel (bounded naturally by segment count), then
+  // compare in playback order for deterministic error messages.
+  const probes = await Promise.all(segmentPaths.map((p) => probeSegment(p)));
+  const ref = probes[0];
+  for (let i = 1; i < probes.length; i++) {
+    const probe = probes[i];
     for (const [key, label] of STREAM_PROPS) {
       if (String(probe[key]) !== String(ref[key])) {
         throw new Error(
@@ -95,17 +97,12 @@ async function validateStreamCompat(segmentPaths) {
 }
 
 /**
- * Concatenate multiple MP4 segments into one file.
- * Uses stream copy - instant regardless of file size.
+ * Concatenate multiple MP4 segments into one file with stream copy.
  *
  * @param {string[]} segmentPaths - Array of segment file paths
  * @param {string} outputPath - Output file path
  * @param {object} [options]
- * @param {boolean} [options.validate=true] - Probe every segment with ffprobe
- *   and reject on codec/resolution/fps/pixel-format mismatch before invoking
- *   ffmpeg. Pass false to skip the probes (e.g. segments known to be uniform
- *   by construction). Skipped with a stderr warning when ffprobe is not on
- *   PATH, since ffmpeg-only installs exist.
+ * @param {boolean} [options.validate=true] - Probe segments with ffprobe first
  * @returns {Promise<void>}
  */
 async function concatSegments(segmentPaths, outputPath, { validate = true } = {}) {
@@ -113,10 +110,6 @@ async function concatSegments(segmentPaths, outputPath, { validate = true } = {}
     throw new Error('concatSegments: at least one segment is required');
   }
 
-  // Validate every segment exists and is non-empty before invoking ffmpeg.
-  // A worker that crashed mid-encode can leave a missing or 0-byte segment;
-  // catching it here yields a clear error instead of a cryptic ffmpeg
-  // concat failure (or, worse, a silently truncated output).
   const badSegments = [];
   for (const p of segmentPaths) {
     let size = -1;
@@ -145,16 +138,11 @@ async function concatSegments(segmentPaths, outputPath, { validate = true } = {}
 
 function runConcat(segmentPaths, outputPath) {
   return new Promise((resolve, reject) => {
-    // Write the list file to os.tmpdir() with a random suffix. This avoids
-    // (a) collisions when multiple concats run concurrently with the same output
-    // (b) polluting the output directory with a stray .txt file.
     const listPath = path.join(
       os.tmpdir(),
       `ffmpeg-render-pro-concat-${crypto.randomBytes(8).toString('hex')}.txt`,
     );
 
-    // Backslash is the path separator on Windows but a legal filename
-    // character on POSIX, so only rewrite separators on win32.
     const listContent = segmentPaths
       .map((p) => {
         const norm = process.platform === 'win32' ? p.replace(/\\/g, '/') : p;

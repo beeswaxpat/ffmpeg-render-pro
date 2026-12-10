@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.beeswaxpat/ffmpeg-render-pro",
-  "description": "Parallel video rendering tools: detect GPU encoders, render, color grade, merge audio, concat.",
+  "description": "Parallel FFmpeg tools for video processing, timelapses, image sequences, long-form loops, multi-layer audio mixing, color grading, and code-driven frame rendering.",
   "repository": {
     "url": "https://github.com/beeswaxpat/ffmpeg-render-pro",
     "source": "github"
   },
   "websiteUrl": "https://github.com/beeswaxpat/ffmpeg-render-pro",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "ffmpeg-render-pro",
-      "version": "1.5.2",
+      "version": "1.6.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

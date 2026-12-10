@@ -2,8 +2,8 @@
  * GPU Detection - Cross-platform encoder discovery
  *
  * Probes ffmpeg for available hardware encoders, validates each with a
- * 1-frame test encode using the encoder's real production args, and returns
- * the best available option.
+ * 1-frame test encode using the encoder's real production args, measures safe
+ * concurrent GPU session capacity, and returns the best available option.
  *
  * Priority: h264_nvenc > h264_videotoolbox > h264_amf > h264_vaapi > h264_qsv > libx264
  *
@@ -22,7 +22,7 @@ const ENCODER_PRIORITY = [
   { name: 'h264_videotoolbox',  label: 'Apple VideoToolbox',     platform: ['darwin'] },
   { name: 'h264_amf',           label: 'AMD AMF',                platform: ['win32'] },
   { name: 'h264_vaapi',         label: 'VA-API (Linux)',         platform: ['linux'] },
-  { name: 'h264_qsv',           label: 'Intel Quick Sync',      platform: ['win32', 'linux'] },
+  { name: 'h264_qsv',           label: 'Intel QSV',              platform: ['win32', 'linux'] },
 ];
 
 const HEVC_ENCODERS = [
@@ -30,8 +30,21 @@ const HEVC_ENCODERS = [
   { name: 'hevc_videotoolbox',  label: 'Apple VideoToolbox (HEVC)', platform: ['darwin'] },
   { name: 'hevc_amf',           label: 'AMD AMF (HEVC)',         platform: ['win32'] },
   { name: 'hevc_vaapi',         label: 'VA-API HEVC (Linux)',    platform: ['linux'] },
-  { name: 'hevc_qsv',           label: 'Intel Quick Sync (HEVC)', platform: ['win32', 'linux'] },
+  { name: 'hevc_qsv',           label: 'Intel QSV (HEVC)',       platform: ['win32', 'linux'] },
 ];
+
+// Explicit BT.709 limited-range tags prevent YouTube and browsers from
+// shifting gamma or colors on dark space/ambient scenes.
+const BT709_COLOR_ARGS = [
+  '-colorspace', 'bt709',
+  '-color_primaries', 'bt709',
+  '-color_trc', 'bt709',
+  '-color_range', 'tv',
+];
+
+// Hardware encoders enforce minimum frame dimensions (e.g. H.264 NVENC rejects
+// frames narrower than 145px on Turing cards with a zero-byte output).
+const GPU_MIN_DIMENSION = 160;
 
 /**
  * Encoder candidates for a platform, in priority order.
@@ -45,6 +58,13 @@ function getEncoderCandidates(platform) {
   };
 }
 
+/**
+ * Return true if the encoder name is a known hardware encoder.
+ */
+function isHardwareEncoder(encoderName) {
+  return typeof encoderName === 'string' && /_(nvenc|videotoolbox|amf|vaapi|qsv)$/.test(encoderName);
+}
+
 // Cache paths are resolved at call time, not module load, so tests (and
 // multi-user setups) can redirect them via FFMPEG_RENDER_PRO_CACHE_DIR after
 // the module is already required.
@@ -56,36 +76,30 @@ function getCacheFile() {
 }
 const CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 // Bump when detection logic changes so upgraded installs re-probe instead of
-// trusting up to 7 days of results from the old logic. v2: 256x256 probe frame
-// (the 64x64 probe was below NVENC's minimum resolution and cached false
-// negatives on NVIDIA hardware). v3: probes now validate with the encoder's
-// real production args from getCodecArgs; v2 results may claim encoders that
-// fail with production args (VideoToolbox -q:v on Intel Macs) or deny
-// encoders that need device init to work at all (VA-API).
-const CACHE_SCHEMA_VERSION = 3;
+// trusting up to 7 days of results from the old logic.
+// v2: 256x256 probe frame (clears NVENC 145px minimum).
+// v3: probes validate with real production args from getCodecArgs.
+// v4: NVENC uses explicit VBR+CQ+spatial-aq args and probes concurrent maxSessions.
+const CACHE_SCHEMA_VERSION = 4;
 
 // Maximum supported resolution (8K)
 const MAX_WIDTH = 7680;
 const MAX_HEIGHT = 4320;
 
-/**
- * Check if ffmpeg is installed and available on PATH.
- * Returns { available: boolean, version: string|null, path: string|null }
- *
- * The result is memoized for the process lifetime: a render invokes this
- * from renderParallel, detectGPU's cache validation, and the CLI banner,
- * and each `ffmpeg -version` spawn costs 100-300ms on Windows. ffmpeg
- * appearing or vanishing mid-process is not a case worth re-probing for.
- */
+// Key process-lifetime caches by resolved ffmpeg binary path so changing
+// FFMPEG_RENDER_PRO_FFMPEG mid-process (e.g. MCP server) takes effect cleanly.
+let _ffmpegCheckBin = null;
 let _ffmpegCheckCache = null;
+
 function ffmpegMissingError(bin) {
   return bin === 'ffmpeg'
     ? 'ffmpeg not found on PATH. Install ffmpeg (https://ffmpeg.org/download.html) or set FFMPEG_RENDER_PRO_FFMPEG to its full path.'
     : `ffmpeg not found at FFMPEG_RENDER_PRO_FFMPEG=${bin}. Fix the path, or unset the variable to use ffmpeg from PATH.`;
 }
+
 function checkFFmpeg() {
-  if (_ffmpegCheckCache !== null) return _ffmpegCheckCache;
   const bin = ffmpegBin();
+  if (_ffmpegCheckCache !== null && _ffmpegCheckBin === bin) return _ffmpegCheckCache;
   try {
     const result = spawnSync(bin, ['-version'], {
       encoding: 'utf-8',
@@ -93,12 +107,11 @@ function checkFFmpeg() {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     if (result.error) {
-      // Not cached: a missing ffmpeg could be installed while the process
-      // (e.g. a long-lived MCP server) is still running.
       return { available: false, version: null, path: null, error: ffmpegMissingError(bin) };
     }
     const versionMatch = (result.stdout || '').match(/ffmpeg version (\S+)/);
     const version = versionMatch ? versionMatch[1] : 'unknown';
+    _ffmpegCheckBin = bin;
     _ffmpegCheckCache = { available: true, version, path: bin, error: null };
     return _ffmpegCheckCache;
   } catch {
@@ -114,18 +127,21 @@ function getFFmpegVersion() {
   return check.version || 'unknown';
 }
 
-// Cache `ffmpeg -encoders` output for the lifetime of this process.
-// Avoids spawning ffmpeg once per candidate encoder.
+// Cache `ffmpeg -encoders` output keyed on resolved binary path.
+let _encodersListBin = null;
 let _encodersListCache = null;
 function getEncodersList() {
-  if (_encodersListCache !== null) return _encodersListCache;
+  const bin = ffmpegBin();
+  if (_encodersListCache !== null && _encodersListBin === bin) return _encodersListCache;
   try {
-    const result = spawnSync(ffmpegBin(), ['-encoders'], {
+    const result = spawnSync(bin, ['-encoders'], {
       encoding: 'utf-8', timeout: 10000,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    _encodersListBin = bin;
     _encodersListCache = result.stdout || '';
   } catch {
+    _encodersListBin = bin;
     _encodersListCache = '';
   }
   return _encodersListCache;
@@ -139,20 +155,7 @@ function isEncoderListed(encoderName) {
 }
 
 /**
- * Validate an encoder by running a 1-frame test encode.
- * This catches cases where the encoder is listed but the driver/hardware is missing.
- *
- * The probe runs the encoder's REAL production args from getCodecArgs, not a
- * bare '-c:v <name>'. A bare probe certifies arg sets that fail at render
- * time (VideoToolbox rejects -q:v on Intel Macs) and fails encoders that
- * need device init and an upload filter to run at all (VA-API), so the probe
- * and the production invocation must be the same command.
- *
- * The probe frame is 256x256: hardware encoders enforce MINIMUM dimensions
- * (H.264 NVENC rejects anything narrower than 145px with a bare "Invalid
- * argument"), so a tiny probe frame reports healthy GPUs as unavailable and
- * silently downgrades every render to CPU. 256x256 clears every known
- * hardware minimum and still encodes in a few milliseconds.
+ * Validate an encoder by running a 1-frame test encode with production args.
  */
 function validateEncoder(encoderName) {
   try {
@@ -164,6 +167,50 @@ function validateEncoder(encoderName) {
     return result.status === 0;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Probe how many concurrent sessions a hardware encoder can sustain (up to 8).
+ * Tests descending [8, 4, 2, 1] using parallel 256x256 short encodes so modern
+ * GPUs (e.g. GeForce drivers with an 8-session cap) pass on the first check in
+ * under a second, while older 2-3 session GPUs drop to their safe limit.
+ *
+ * @param {string} encoderName
+ * @param {number[]} [tiers=[8, 4, 2, 1]]
+ * @returns {number}
+ */
+function probeMaxSessions(encoderName, tiers = [8, 4, 2, 1]) {
+  if (!isHardwareEncoder(encoderName)) return 0;
+  const bin = ffmpegBin();
+  const codecArgs = getCodecArgs(encoderName);
+  const nullTarget = os.platform() === 'win32' ? 'NUL' : '/dev/null';
+  const script = `
+    const { spawn } = require('child_process');
+    const [bin, nullTarget, tiersJson, argsJson] = process.argv.slice(1);
+    const tiers = JSON.parse(tiersJson);
+    const codecArgs = JSON.parse(argsJson);
+    const runN = (n) => Promise.all(Array.from({ length: n }, () => new Promise((res) => {
+      const p = spawn(bin, ['-v', 'error', '-f', 'lavfi', '-i', 'nullsrc=s=256x256:d=0.25:r=30', ...codecArgs, '-f', 'null', nullTarget], { stdio: 'ignore' });
+      const timer = setTimeout(() => { try { p.kill(); } catch {} res(false); }, 8000);
+      p.on('error', () => { clearTimeout(timer); res(false); });
+      p.on('close', (code) => { clearTimeout(timer); res(code === 0); });
+    }))).then((results) => results.every(Boolean));
+    (async () => {
+      for (const n of tiers) {
+        if (await runN(n)) { process.stdout.write(String(n)); return; }
+      }
+      process.stdout.write('1');
+    })();
+  `;
+  try {
+    const r = spawnSync(process.execPath, [
+      '-e', script, bin, nullTarget, JSON.stringify(tiers), JSON.stringify(codecArgs),
+    ], { encoding: 'utf-8', timeout: 25000, stdio: ['ignore', 'pipe', 'pipe'] });
+    const n = parseInt((r.stdout || '').trim(), 10);
+    return Number.isInteger(n) && n >= 1 ? n : 1;
+  } catch {
+    return 1;
   }
 }
 
@@ -202,19 +249,21 @@ function saveCache(result) {
 }
 
 /**
- * Detect the best available GPU encoder.
+ * Detect the best available GPU encoder and its concurrent session capacity.
  *
  * @param {Object} [options]
  * @param {boolean} [options.force=false] - Ignore cache, re-probe
  * @param {boolean} [options.verbose=false] - Log probe details
  * @param {string} [options.forceEncoder] - 'cpu' to skip GPU, 'gpu' to require GPU
- * @returns {{ h264: string, hevc: string|null, label: string, isGpu: boolean, all: object[] }}
+ * @returns {{ h264: string, hevc: string|null, label: string, isGpu: boolean, maxSessions: number, all: object[] }}
  */
 function detectGPU(options = {}) {
   const { force = false, verbose = false, forceEncoder } = options;
 
-  // Re-probing? Clear the encoders cache so we re-read ffmpeg -encoders.
-  if (force) _encodersListCache = null;
+  if (force) {
+    _encodersListCache = null;
+    _encodersListBin = null;
+  }
 
   // Force CPU mode - skip all probing
   if (forceEncoder === 'cpu') {
@@ -224,6 +273,7 @@ function detectGPU(options = {}) {
       hevc: null,
       label: 'CPU (libx264) [forced]',
       isGpu: false,
+      maxSessions: 0,
       all: [{ name: 'libx264', label: 'CPU (libx264)', codec: 'h264' }],
     };
   }
@@ -231,9 +281,12 @@ function detectGPU(options = {}) {
   // Check cache first (unless forcing)
   if (!force && forceEncoder !== 'gpu') {
     const cached = loadCache();
-    if (cached) {
+    if (cached && cached.result) {
       if (verbose) console.log('  GPU detection: using cached result');
-      return cached.result;
+      return {
+        maxSessions: cached.result.isGpu ? 1 : 0,
+        ...cached.result,
+      };
     }
   }
 
@@ -270,6 +323,13 @@ function detectGPU(options = {}) {
     );
   }
 
+  // Probe concurrent session limit when a GPU encoder is available
+  let maxSessions = 0;
+  if (isGpu) {
+    maxSessions = probeMaxSessions(bestH264);
+    if (verbose) console.log(`    \u2713 Concurrent GPU sessions: ${maxSessions}`);
+  }
+
   // Test HEVC encoders
   let bestHevc = null;
   for (const encoder of hevcCandidates) {
@@ -289,6 +349,7 @@ function detectGPU(options = {}) {
     hevc: bestHevc,
     label: bestLabel,
     isGpu,
+    maxSessions,
     all: available,
   };
 
@@ -298,9 +359,6 @@ function detectGPU(options = {}) {
 
 /**
  * Validate render dimensions are within safe bounds.
- * @param {number} width
- * @param {number} height
- * @throws {Error} if dimensions exceed 8K
  */
 function validateResolution(width, height) {
   if (width <= 0 || height <= 0 || isNaN(width) || isNaN(height)) {
@@ -311,41 +369,28 @@ function validateResolution(width, height) {
   }
 }
 
-// VideoToolbox constant-quality: -q:v runs 1..100 where HIGHER is better,
-// the inverse of the package-wide cq/crf convention (lower is better). Map
-// the x264 crf domain [0..51] onto VT's [100..1]: q = 100 - 2*cq, clamped to
-// VT's valid range. Anchors: cq 0 -> 100 (near lossless), cq 18 -> 64
-// (community guidance puts crf 18 near q:v 65), default cq 20 -> 60,
-// cq >= 50 clamps to 1. Note: VT implements -q:v only on Apple Silicon;
-// Intel Macs reject it, which the real-args probe catches (CPU fallback).
 function vtQuality(cq) {
   return String(Math.max(1, Math.min(100, Math.round(100 - cq * 2))));
 }
 
 /**
  * Get the full ffmpeg invocation recipe for an encoder, split by role:
- *   inputArgs  - args that must run before encoding starts. These are ffmpeg
- *                GLOBAL options (hardware device init), which ffmpeg accepts
- *                at any argv position, so flattening them into output args
- *                is also valid.
- *   filter     - a -vf chain the encoder REQUIRES to receive frames it can
- *                accept (null for encoders that take software frames).
- *   outputArgs - the '-c:v ...' output options.
+ *   inputArgs  - hardware device init global options
+ *   filter     - required -vf upload chain (e.g. VA-API), or null
+ *   outputArgs - '-c:v ...' output options
  *
- * Callers that build their own -vf chain (color grading etc.) must merge
- * `filter` into that chain rather than passing a second -vf: ffmpeg only
- * honors the LAST -vf per stream and silently drops the others.
- *
- * @param {string} encoder - Encoder name (e.g. 'h264_vaapi')
- * @param {Object} [options] - Same options as getCodecArgs
+ * @param {string} encoder
+ * @param {Object} [options]
+ * @param {number} [options.crf=20]
+ * @param {number} [options.cq=20]
+ * @param {string} [options.preset]
+ * @param {number} [options.threads] - Optional software encoder thread cap
  * @returns {{ inputArgs: string[], filter: string|null, outputArgs: string[] }}
  */
 function getEncoderIO(encoder, options = {}) {
-  const { crf = 20, cq = 20, preset } = options;
+  const { crf = 20, cq = 20, preset, threads } = options;
+  const threadArgs = Number.isInteger(threads) && threads > 0 ? ['-threads', String(threads)] : [];
   const soft = (outputArgs) => ({ inputArgs: [], filter: null, outputArgs });
-  // VA-API encoders accept only VAAPI hardware surfaces: they need a device
-  // plus an nv12 upload filter or every invocation fails. No device path is
-  // given so ffmpeg auto-picks the default DRM render node or X11 display.
   const vaapi = (outputArgs) => ({
     inputArgs: ['-init_hw_device', 'vaapi=va', '-filter_hw_device', 'va'],
     filter: 'format=nv12,hwupload',
@@ -354,11 +399,13 @@ function getEncoderIO(encoder, options = {}) {
 
   switch (encoder) {
     case 'libx264':
-      return soft(['-c:v', 'libx264', '-preset', preset || 'fast', '-crf', String(crf)]);
+      return soft(['-c:v', 'libx264', '-preset', preset || 'fast', '-crf', String(crf), ...threadArgs]);
+    case 'libx265':
+      return soft(['-c:v', 'libx265', '-preset', preset || 'fast', '-crf', String(crf), '-tag:v', 'hvc1', ...threadArgs]);
     case 'h264_nvenc':
-      return soft(['-c:v', 'h264_nvenc', '-preset', preset || 'p4', '-cq', String(cq)]);
+      return soft(['-c:v', 'h264_nvenc', '-preset', preset || 'p4', '-rc', 'vbr', '-cq', String(cq), '-b:v', '0', '-spatial-aq', '1']);
     case 'hevc_nvenc':
-      return soft(['-c:v', 'hevc_nvenc', '-preset', preset || 'p4', '-cq', String(cq), '-tag:v', 'hvc1']);
+      return soft(['-c:v', 'hevc_nvenc', '-preset', preset || 'p4', '-rc', 'vbr', '-cq', String(cq), '-b:v', '0', '-spatial-aq', '1', '-tag:v', 'hvc1']);
     case 'h264_videotoolbox':
       return soft(['-c:v', 'h264_videotoolbox', '-q:v', vtQuality(cq)]);
     case 'h264_amf':
@@ -376,21 +423,12 @@ function getEncoderIO(encoder, options = {}) {
     case 'hevc_qsv':
       return soft(['-c:v', 'hevc_qsv', '-global_quality', String(cq), '-tag:v', 'hvc1']);
     default:
-      return soft(['-c:v', encoder, '-preset', preset || 'fast', '-crf', String(crf)]);
+      return soft(['-c:v', encoder, '-preset', preset || 'fast', '-crf', String(crf), ...threadArgs]);
   }
 }
 
 /**
- * Get codec args for the given encoder as a flat array to splice in front
- * of the output path (the shape every existing caller expects).
- *
- * For VA-API the array also carries the device init (global options, valid
- * at any argv position) and a '-vf format=nv12,hwupload' pair, because the
- * encoder cannot run without them. Callers that pass their own -vf must use
- * getEncoderIO() and merge `filter` into their chain instead; ffmpeg only
- * honors the last -vf per stream. A trailing '-pix_fmt yuv420p' after these
- * args is safe: ffmpeg downgrades an unsupported requested format to an
- * "Incompatible pixel format ... auto-selecting" warning (verified on 8.0.1).
+ * Get codec args for the given encoder as a flat array.
  */
 function getCodecArgs(encoder, options = {}) {
   const io = getEncoderIO(encoder, options);
@@ -407,9 +445,14 @@ module.exports = {
   getEncoderIO,
   getEncoderCandidates,
   validateEncoder,
+  probeMaxSessions,
+  isHardwareEncoder,
   getFFmpegVersion,
   checkFFmpeg,
   validateResolution,
+  BT709_COLOR_ARGS,
+  GPU_MIN_DIMENSION,
+  CACHE_SCHEMA_VERSION,
   MAX_WIDTH,
   MAX_HEIGHT,
 };

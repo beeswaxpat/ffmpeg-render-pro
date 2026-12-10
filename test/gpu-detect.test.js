@@ -63,13 +63,13 @@ function main() {
       result: SENTINEL,
       timestamp: Date.now(),
       ffmpegVersion: gpu.getFFmpegVersion(),
-      cacheSchemaVersion: 3,
+      cacheSchemaVersion: gpu.CACHE_SCHEMA_VERSION,
       ...overrides,
     }, null, 2));
   };
 
   writeCache();
-  test('valid cache is accepted (schema 3, fresh, matching ffmpeg version)', () => {
+  test('valid cache is accepted (current schema, fresh, matching ffmpeg version)', () => {
     assert.strictEqual(gpu.detectGPU().h264, 'sentinel-encoder');
   });
 
@@ -82,9 +82,9 @@ function main() {
     assert.notStrictEqual(gpu.detectGPU().h264, 'sentinel-encoder');
   });
 
-  test('rejected cache triggers a re-probe that saves schema 3 into the override dir', () => {
+  test('rejected cache triggers a re-probe that saves current schema into the override dir', () => {
     const data = JSON.parse(fs.readFileSync(cacheFile, 'utf-8'));
-    assert.strictEqual(data.cacheSchemaVersion, 3);
+    assert.strictEqual(data.cacheSchemaVersion, gpu.CACHE_SCHEMA_VERSION);
     assert.notStrictEqual(data.result.h264, 'sentinel-encoder');
   });
 
@@ -109,17 +109,23 @@ function main() {
   // =========================================================================
   // getCodecArgs shapes
   // =========================================================================
-  test('libx264 args (crf path)', () => {
+  test('libx264 args (crf path + optional threads)', () => {
     assert.deepStrictEqual(gpu.getCodecArgs('libx264'),
       ['-c:v', 'libx264', '-preset', 'fast', '-crf', '20']);
+    assert.deepStrictEqual(gpu.getCodecArgs('libx264', { threads: 2 }),
+      ['-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-threads', '2']);
   });
-  test('h264_nvenc args', () => {
+  test('h264_nvenc args (explicit VBR + CQ + spatial AQ)', () => {
     assert.deepStrictEqual(gpu.getCodecArgs('h264_nvenc', { cq: 19 }),
-      ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '19']);
+      ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '19', '-b:v', '0', '-spatial-aq', '1']);
   });
   test('hevc_nvenc args tag hvc1', () => {
     assert.deepStrictEqual(gpu.getCodecArgs('hevc_nvenc'),
-      ['-c:v', 'hevc_nvenc', '-preset', 'p4', '-cq', '20', '-tag:v', 'hvc1']);
+      ['-c:v', 'hevc_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '20', '-b:v', '0', '-spatial-aq', '1', '-tag:v', 'hvc1']);
+  });
+  test('libx265 args tag hvc1', () => {
+    assert.deepStrictEqual(gpu.getCodecArgs('libx265', { crf: 22 }),
+      ['-c:v', 'libx265', '-preset', 'fast', '-crf', '22', '-tag:v', 'hvc1']);
   });
   test('h264_amf args (cqp)', () => {
     assert.deepStrictEqual(gpu.getCodecArgs('h264_amf', { cq: 22 }),
@@ -138,8 +144,8 @@ function main() {
       ['-c:v', 'hevc_qsv', '-global_quality', '23', '-tag:v', 'hvc1']);
   });
   test('unknown encoder falls back to the crf path', () => {
-    assert.deepStrictEqual(gpu.getCodecArgs('libx265', { crf: 22 }),
-      ['-c:v', 'libx265', '-preset', 'fast', '-crf', '22']);
+    assert.deepStrictEqual(gpu.getCodecArgs('libsvtav1', { crf: 28 }),
+      ['-c:v', 'libsvtav1', '-preset', 'fast', '-crf', '28']);
   });
   test('preset override is honored', () => {
     assert.ok(gpu.getCodecArgs('libx264', { preset: 'veryslow' }).includes('veryslow'));

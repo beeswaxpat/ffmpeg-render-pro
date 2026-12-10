@@ -203,9 +203,13 @@ async function main() {
   // Spawn ffmpeg encoder. Callers can override the encoder args by passing
   // workerData: { codecArgs: ['-c:v', ..., ...] } to renderParallel; the
   // default matches the parallel-segment recipe (CPU x264, fast, crf 20).
+  const defaultThreads = Number.isInteger(workerData.threads) && workerData.threads > 0
+    ? ['-threads', String(workerData.threads)]
+    : [];
   const codecArgs = Array.isArray(workerData.codecArgs) && workerData.codecArgs.length > 0
     ? workerData.codecArgs
-    : ['-c:v', 'libx264', '-preset', 'fast', '-crf', '20'];
+    : ['-c:v', 'libx264', '-preset', 'fast', '-crf', '20', ...defaultThreads];
+  const faststartArgs = workerData.faststart === false ? [] : ['-movflags', '+faststart'];
   const ffmpeg = spawn(process.env.FFMPEG_RENDER_PRO_FFMPEG || 'ffmpeg', [
     '-y',
     '-f', 'rawvideo',
@@ -215,7 +219,8 @@ async function main() {
     '-i', 'pipe:0',
     ...codecArgs,
     '-pix_fmt', 'yuv420p',
-    '-movflags', '+faststart',
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    ...faststartArgs,
     segmentPath,
   ], { stdio: ['pipe', 'pipe', 'pipe'] });
 

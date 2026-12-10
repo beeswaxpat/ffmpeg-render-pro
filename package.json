@@ -1,7 +1,7 @@
 {
   "name": "ffmpeg-render-pro",
-  "version": "1.5.2",
-  "description": "Parallel video rendering with live dashboard, GPU auto-detection, checkpoint system, and stream-copy concat. Includes an MCP server, a Claude Code skill, and a CLI.",
+  "version": "1.6.0",
+  "description": "Parallel FFmpeg toolkit for Node.js: vertical Shorts, optical-flow timelapses, image sequences, long-form crossfade loops, multi-layer audio mixing, and frame-by-frame code rendering. CLI, library, and MCP server.",
   "mcpName": "io.github.beeswaxpat/ffmpeg-render-pro",
   "main": "src/index.js",
   "bin": {
@@ -24,8 +24,8 @@
     "detect-gpu": "node bin/ffmpeg-render-pro.js detect-gpu",
     "info": "node bin/ffmpeg-render-pro.js info",
     "mcp": "node src/mcp-server.mjs",
-    "test": "node test/smoke.js && node test/checkpoint.test.js && node test/concat.test.js && node test/gpu-detect.test.js && node test/dashboard.test.js && node test/cli.test.js && node test/ffmpeg-bin.test.js && node test/renderer.test.js && node test/encoder.test.js && node test/audio-merge.test.js && node test/mcp-smoke.js && node test/e2e.js",
-    "test:unit": "node test/checkpoint.test.js && node test/concat.test.js && node test/gpu-detect.test.js && node test/dashboard.test.js && node test/cli.test.js && node test/ffmpeg-bin.test.js && node test/renderer.test.js && node test/encoder.test.js && node test/audio-merge.test.js",
+    "test": "node test/smoke.js && node test/checkpoint.test.js && node test/concat.test.js && node test/gpu-detect.test.js && node test/dashboard.test.js && node test/cli.test.js && node test/ffmpeg-bin.test.js && node test/renderer.test.js && node test/encoder.test.js && node test/audio-merge.test.js && node test/pipelines.test.js && node test/mcp-smoke.js && node test/e2e.js",
+    "test:unit": "node test/checkpoint.test.js && node test/concat.test.js && node test/gpu-detect.test.js && node test/dashboard.test.js && node test/cli.test.js && node test/ffmpeg-bin.test.js && node test/renderer.test.js && node test/encoder.test.js && node test/audio-merge.test.js && node test/pipelines.test.js",
     "test:smoke": "node test/smoke.js",
     "test:mcp": "node test/mcp-smoke.js",
     "test:e2e": "node test/e2e.js",
@@ -46,7 +46,12 @@
     "color-grading",
     "checkpoint",
     "audio",
+    "audio-mixer",
     "concat",
+    "timelapse",
+    "minterpolate",
+    "loop",
+    "lut",
     "mcp",
     "mcp-server",
     "model-context-protocol",
@@ -71,7 +76,7 @@
     "node": ">=18.0.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
-    "zod": "^3.25.76"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
   }
 }

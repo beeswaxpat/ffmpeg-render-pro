@@ -1,21 +1,9 @@
 /**
  * Parallel Renderer - Split renders across N worker threads
  *
- * The core engine. Splits frame ranges across workers, each encoding
- * independently to a segment MP4, then stream-copy concats the result.
- *
- * This module is GENERIC - it doesn't know what generates frames.
- * You provide a workerScript path that handles frame generation.
- *
- * Architecture:
- *   1. Validate inputs + check ffmpeg availability
- *   2. Calculate optimal workers (or use override)
- *   3. Start dashboard + auto-open browser BEFORE render
- *   4. Split totalFrames into N ranges
- *   5. Spawn N workers, each renders its range to a segment
- *   6. Collect progress via message passing -> feed to ProgressTracker
- *   7. Concat segments with stream copy (instant)
- *   8. Cleanup temp files
+ * Splits frame ranges across workers, each encoding independently to a
+ * segment MP4 (CPU x264 or parallel GPU when enabled), then stream-copy
+ * concats the result into a faststart MP4.
  */
 const { Worker } = require('worker_threads');
 const { spawnSync } = require('child_process');
@@ -26,7 +14,14 @@ const { concatSegments } = require('./concat');
 const { getOptimalWorkers, planWorkers, computeTotalFrames } = require('./config');
 const { ProgressTracker } = require('./progress');
 const { startDashboard } = require('./dashboard-server');
-const { checkFFmpeg, validateResolution } = require('./gpu-detect');
+const {
+  checkFFmpeg,
+  validateResolution,
+  detectGPU,
+  getCodecArgs,
+  isHardwareEncoder,
+  GPU_MIN_DIMENSION,
+} = require('./gpu-detect');
 const { ffprobeBin } = require('./ffmpeg-bin');
 
 const STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1000;
@@ -38,9 +33,7 @@ function makeAbortError() {
 }
 
 /**
- * Remove leftover `.parallel-temp*` dirs from renders that were hard-killed
- * (no cleanup ran). A dir is only swept when its newest entry is over a day
- * old, so a concurrent render's still-encoding segments are never touched.
+ * Remove leftover `.parallel-temp*` dirs from hard-killed renders (>24h old).
  */
 function sweepStaleTempDirs(outputDir) {
   let entries;
@@ -63,12 +56,7 @@ function sweepStaleTempDirs(outputDir) {
 }
 
 /**
- * Best-effort output verification: one ffprobe read of container metadata
- * (stream nb_frames, falling back to format duration). Deliberately NOT
- * -count_packets / -count_frames, which decode the whole file and are far
- * too slow for long-form output. Prints a one-line stderr WARNING when the
- * output disagrees with the requested length by more than one frame; never
- * fails the render; silent when ffprobe is missing or metadata is unreadable.
+ * Best-effort output verification via one container-metadata ffprobe read.
  */
 function verifyOutput(outputPath, totalFrames, fps) {
   let result;
@@ -105,27 +93,32 @@ function verifyOutput(outputPath, totalFrames, fps) {
 }
 
 /**
- * Render a video using parallel workers.
+ * Render a video using parallel worker threads.
  *
  * @param {Object} options
- * @param {string} options.workerScript - Path to worker .js file (receives workerData via worker_threads)
+ * @param {string} options.workerScript - Path to worker .js file
  * @param {string} options.outputPath - Final output video path
- * @param {number} [options.width=1920] - Frame width
- * @param {number} [options.height=1080] - Frame height
- * @param {number} [options.fps=60] - Framerate
+ * @param {number} [options.width=1920] - Frame width (even)
+ * @param {number} [options.height=1080] - Frame height (even)
+ * @param {number} [options.fps=60] - Framerate (1-240)
  * @param {number} [options.duration=60] - Duration in seconds
  * @param {number} [options.workerCount] - Override auto-detected worker count
  * @param {number} [options.seed=42] - RNG seed for deterministic output
  * @param {string} [options.title='Render'] - Title shown in dashboard
+ * @param {string} [options.codec] - Encoder override (e.g. 'libx264', 'h264_nvenc')
+ * @param {boolean} [options.useGpu=false] - Auto-select detected GPU encoder for parallel segments
+ * @param {number} [options.crf] - CPU quality (0-51)
+ * @param {number} [options.cq] - GPU quality (0-51)
+ * @param {string} [options.encoderPreset] - Encoder preset override
  * @param {Object} [options.workerData={}] - Extra data passed to each worker
  * @param {boolean} [options.dashboard=true] - Enable live dashboard
  * @param {boolean} [options.autoOpen=true] - Auto-open dashboard in browser
  * @param {number} [options.dashboardPort=8080] - Dashboard starting port
- * @param {number} [options.maxWorkers=8] - Cap for auto worker count (ignored when workerCount is set)
- * @param {number} [options.dashboardLingerMs=30000] - How long to keep the dashboard alive after completion. Pass 0 to return immediately (library use).
- * @param {AbortSignal} [options.signal] - Abort the render: workers are stopped, temp files removed, and the promise rejects with an Error whose name is 'AbortError'.
- * @param {boolean} [options.quiet=false] - Write banner/status lines to stderr instead of stdout and disable the terminal progress ticker (dashboard JSON files are still written). Keeps stdout byte-clean for protocol use, e.g. MCP stdio.
- * @returns {Promise<{ outputPath: string, elapsed: number, totalFrames: number, avgFps: number }>}
+ * @param {number} [options.maxWorkers=8] - Cap for auto worker count
+ * @param {number} [options.dashboardLingerMs=30000] - Keep dashboard alive after completion (0 = return immediately)
+ * @param {AbortSignal} [options.signal] - AbortSignal for clean cancellation
+ * @param {boolean} [options.quiet=false] - Keep stdout byte-clean (status to stderr)
+ * @returns {Promise<{ outputPath: string, elapsed: number, totalFrames: number, avgFps: number, codec: string, workers: number }>}
  */
 async function renderParallel(options) {
   const {
@@ -138,6 +131,11 @@ async function renderParallel(options) {
     workerCount: requestedWorkers,
     seed = 42,
     title = 'Render',
+    codec: requestedCodec,
+    useGpu = false,
+    crf,
+    cq,
+    encoderPreset,
     workerData: extraWorkerData = {},
     dashboard = true,
     autoOpen = true,
@@ -156,9 +154,6 @@ async function renderParallel(options) {
 
   validateResolution(width, height);
 
-  // The encode pipeline emits yuv420p, which requires even dimensions.
-  // Catch it here with a clear message instead of letting ffmpeg fail deep
-  // inside a worker with "height not divisible by 2".
   if (width % 2 !== 0 || height % 2 !== 0) {
     throw new Error(
       `Resolution ${width}x${height} must have even width and height for yuv420p encoding. ` +
@@ -193,35 +188,70 @@ async function renderParallel(options) {
     if (signal.aborted) throw makeAbortError();
   }
 
-  // All human-facing status output funnels through here: quiet renders keep
-  // stdout byte-clean (MCP stdio treats stdout as a protocol channel) and
-  // route these lines to stderr instead.
   const say = quiet
     ? (line = '') => process.stderr.write(line + '\n')
     : (line = '') => console.log(line);
 
+  // Resolve encoder choice (CPU default for determinism; GPU when requested via useGpu or codec)
+  let resolvedCodec = requestedCodec || 'libx264';
+  let gpuSessionCap = null;
+
+  if (!requestedCodec && useGpu) {
+    const gpu = detectGPU();
+    if (gpu.isGpu) {
+      resolvedCodec = gpu.h264;
+      gpuSessionCap = gpu.maxSessions || 1;
+    } else {
+      say('  Note: GPU requested but no hardware encoder found; using CPU (libx264).');
+    }
+  } else if (requestedCodec && isHardwareEncoder(requestedCodec)) {
+    const gpu = detectGPU();
+    if (gpu.isGpu && gpu.maxSessions > 0) {
+      gpuSessionCap = gpu.maxSessions;
+    }
+  }
+
+  // Guard hardware minimum dimensions (NVENC rejects <145px wide with 0-byte output)
+  if (isHardwareEncoder(resolvedCodec) && (width < GPU_MIN_DIMENSION || height < GPU_MIN_DIMENSION)) {
+    process.stderr.write(
+      `  Warning: ${width}x${height} is below hardware minimum (${GPU_MIN_DIMENSION}px); falling back to libx264.\n`
+    );
+    resolvedCodec = 'libx264';
+    gpuSessionCap = null;
+  }
+
   const totalFrames = computeTotalFrames(fps, duration);
-  const auto = getOptimalWorkers({ width, height, maxWorkers });
+  const effectiveMaxWorkers = gpuSessionCap ? Math.min(maxWorkers, gpuSessionCap) : maxWorkers;
+  const auto = getOptimalWorkers({ width, height, maxWorkers: effectiveMaxWorkers });
   const requestedN = Number.isInteger(requestedWorkers) && requestedWorkers > 0 ? requestedWorkers : auto.workers;
-  // planWorkers() returns the TRUE worker count after ceil() chunking, so the
-  // console banner, progress tracker, and dashboard never show idle phantom
-  // workers (e.g. 10 frames / 8 requested -> 5 real workers).
   const { workers: numWorkers, framesPerWorker } = planWorkers(totalFrames, requestedN);
+  const threadsPerWorker = Math.max(1, Math.floor(auto.cpuCores / numWorkers));
+
+  // Build codecArgs unless caller explicitly provided workerData.codecArgs
+  let resolvedCodecArgs = Array.isArray(extraWorkerData.codecArgs) && extraWorkerData.codecArgs.length > 0
+    ? extraWorkerData.codecArgs
+    : null;
+
+  if (!resolvedCodecArgs && (requestedCodec || useGpu || crf !== undefined || cq !== undefined || encoderPreset !== undefined)) {
+    resolvedCodecArgs = getCodecArgs(resolvedCodec, {
+      crf: crf ?? 20,
+      cq: cq ?? crf ?? 20,
+      preset: encoderPreset,
+      threads: isHardwareEncoder(resolvedCodec) ? undefined : threadsPerWorker,
+    });
+  }
 
   // Ensure output directory exists
   const outputDir = path.dirname(path.resolve(outputPath));
   if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
 
-  // Temp directory for segments. The name carries a random suffix so two
-  // renders targeting the same output directory can't overwrite each other's
-  // segments or delete each other's temp dir during cleanup.
   sweepStaleTempDirs(outputDir);
   const tempDir = path.join(outputDir, `.parallel-temp-${crypto.randomBytes(4).toString('hex')}`);
   if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
 
   if (quiet) {
     process.stderr.write(
-      `  ffmpeg-render-pro: ${totalFrames.toLocaleString()} frames (${duration}s @ ${fps}fps, ${width}x${height}), ${numWorkers} workers -> ${outputPath}\n`
+      `  ffmpeg-render-pro: ${totalFrames.toLocaleString()} frames (${duration}s @ ${fps}fps, ${width}x${height}), ${numWorkers} workers [${resolvedCodec}] -> ${outputPath}\n`
     );
   } else {
     console.log('');
@@ -231,6 +261,7 @@ async function renderParallel(options) {
     console.log(`  Title:         ${title}`);
     console.log(`  Total frames:  ${totalFrames.toLocaleString()} (${duration}s @ ${fps}fps)`);
     console.log(`  Resolution:    ${width}x${height} (${auto.tier})`);
+    console.log(`  Encoder:       ${resolvedCodec}${!isHardwareEncoder(resolvedCodec) ? ` (${threadsPerWorker} threads/worker)` : ''}`);
     console.log(`  Per worker:    ~${framesPerWorker.toLocaleString()} frames`);
     console.log(`  System:        ${auto.cpuCores} cores, ${auto.totalRamMB}MB RAM`);
     console.log(`  ffmpeg:        ${ffmpegStatus.version}`);
@@ -239,8 +270,6 @@ async function renderParallel(options) {
     console.log('');
   }
 
-  // Progress tracker. terminalStream: null disables the ANSI ticker while
-  // keeping the dashboard JSON writes.
   const progress = new ProgressTracker({
     numWorkers,
     totalFrames,
@@ -251,7 +280,6 @@ async function renderParallel(options) {
     terminalStream: quiet ? null : process.stdout,
   });
 
-  // Start dashboard and auto-open browser BEFORE rendering begins
   let dashboardHandle = null;
   if (dashboard) {
     progress.setPhase('initializing', `Setting up ${numWorkers} workers...`);
@@ -261,8 +289,6 @@ async function renderParallel(options) {
         dir: outputDir,
         port: dashboardPort,
         autoOpen,
-        // quiet promises a byte-clean stdout; the dashboard URL box must not
-        // bypass that promise, so it is silenced and re-announced via say().
         silent: quiet,
       });
       if (quiet && dashboardHandle) say(`  Dashboard: ${dashboardHandle.url}`);
@@ -273,43 +299,30 @@ async function renderParallel(options) {
 
   const startTime = Date.now();
   const segmentPaths = [];
-  const workers = [];
+  const liveWorkers = new Map();
 
-  // Track worker states with Set to avoid race condition double-counting
   const renderingWorkers = new Set();
   const forwardingWorkers = new Set();
   const doneWorkers = new Set();
 
-  // --- Graceful shutdown on SIGINT/SIGTERM + error-path cleanup ---
-  // Install scoped handlers and remove them when renderParallel finishes.
-  // This prevents handler accumulation across repeated calls.
   let cleanedUp = false;
 
-  // Error-path cleanup. Awaits worker termination BEFORE removing the temp
-  // dir: terminate() is async, and each worker's ffmpeg child holds its
-  // segment file open until the pipe closes, so an early rmSync hits
-  // EBUSY/EPERM on Windows and silently leaks the multi-GB temp dir.
   async function cleanup() {
     if (cleanedUp) return;
     cleanedUp = true;
     say('\n  Shutting down gracefully...');
     progress.stop();
-    await Promise.allSettled(workers.map((w) => w.terminate()));
-    // Use rmSync (recursive, force) - handles locked files gracefully on Windows.
+    await Promise.allSettled([...liveWorkers.values()].map((w) => w.terminate()));
+    liveWorkers.clear();
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
   }
 
-  // Signal handlers stay synchronous by design: awaiting terminate() here
-  // would mean process.exit() runs from a promise callback, and a second
-  // Ctrl+C (or the OS) can kill the process mid-await regardless, so the
-  // await buys nothing it can guarantee. Best-effort terminate + rmSync;
-  // sweepStaleTempDirs reclaims anything a lost race leaves behind.
   const onSignal = (exitCode) => {
     cleanedUp = true;
     say('\n  Shutting down gracefully...');
     progress.stop();
     if (dashboardHandle) dashboardHandle.stop().catch(() => {});
-    for (const w of workers) {
+    for (const w of liveWorkers.values()) {
       try { w.terminate(); } catch {}
     }
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
@@ -325,7 +338,6 @@ async function renderParallel(options) {
     process.removeListener('SIGTERM', onSigterm);
   };
 
-  // --- Abort wiring ---
   let onAbort = null;
   let abortPromise = null;
   if (signal) {
@@ -333,29 +345,28 @@ async function renderParallel(options) {
       onAbort = () => reject(makeAbortError());
       signal.addEventListener('abort', onAbort, { once: true });
     });
-    // The race below can settle on the render side first; without this no-op
-    // handler a later abort() would raise an unhandled rejection.
     abortPromise.catch(() => {});
   }
 
-  // Spawn one attempt of one worker's frame range.
   const spawnAttempt = (index, startFrame, endFrame, segmentPath) => new Promise((resolve, reject) => {
     const worker = new Worker(workerScript, {
       workerData: {
         ...extraWorkerData,
+        ...(resolvedCodecArgs ? { codecArgs: resolvedCodecArgs } : {}),
+        threads: extraWorkerData.threads ?? threadsPerWorker,
+        faststart: extraWorkerData.faststart ?? false,
         width, height, fps, seed,
         startFrame, endFrame, segmentPath,
         workerId: index, totalFrames, duration,
       },
     });
-    workers.push(worker);
+    liveWorkers.set(index, worker);
 
     worker.on('message', (msg) => {
       if (msg.type === 'progress') {
         if (!renderingWorkers.has(msg.workerId)) {
           renderingWorkers.add(msg.workerId);
           if (renderingWorkers.size === 1) {
-            // First worker to start rendering
             progress.setPhase('rendering', `Rendering ${totalFrames.toLocaleString()} frames across ${numWorkers} workers...`);
           }
         }
@@ -367,34 +378,33 @@ async function renderParallel(options) {
           status: 'rendering',
         });
       } else if (msg.type === 'fast-forward-start') {
-        // Structured message from workers that are fast-forwarding state.
         forwardingWorkers.add(msg.workerId);
         progress.updateWorker(msg.workerId, { status: 'fast-forward' });
-        progress.setPhase('fast-forward', `Fast-forwarding worker state (${forwardingWorkers.size}/${numWorkers} workers) - this is the slow part...`);
+        progress.setPhase('fast-forward', `Fast-forwarding worker state (${forwardingWorkers.size}/${numWorkers} workers)...`);
       } else if (msg.type === 'log') {
-        // Backwards-compat: old workers used type:'log' with a 'Fast-forward' substring.
         if (msg.msg && msg.msg.includes('Fast-forward')) {
           forwardingWorkers.add(msg.workerId);
           progress.updateWorker(msg.workerId, { status: 'fast-forward' });
-          progress.setPhase('fast-forward', `Fast-forwarding worker state (${forwardingWorkers.size}/${numWorkers} workers) - this is the slow part...`);
+          progress.setPhase('fast-forward', `Fast-forwarding worker state (${forwardingWorkers.size}/${numWorkers} workers)...`);
         }
       } else if (msg.type === 'done') {
         doneWorkers.add(msg.workerId);
         progress.workerDone(msg.workerId);
+        liveWorkers.delete(index);
         resolve(msg);
       } else if (msg.type === 'error') {
+        liveWorkers.delete(index);
         reject(new Error(`Worker ${msg.workerId} failed: ${msg.error}`));
       }
     });
 
     worker.on('error', (err) => {
+      liveWorkers.delete(index);
       reject(new Error(`Worker ${index} error: ${err.message}`));
     });
 
     worker.on('exit', (code) => {
-      // If a worker exits without sending a `done` message, resolve anyway
-      // (the segment file will still be checked during concat). This prevents
-      // the Promise.all from hanging forever on silent exits.
+      liveWorkers.delete(index);
       if (!doneWorkers.has(index)) {
         if (code === 0 || code === null) {
           resolve({ type: 'done', workerId: index, implicit: true });
@@ -405,11 +415,6 @@ async function renderParallel(options) {
     });
   });
 
-  // One-shot retry: a failed worker's range is respawned once before the
-  // render is failed. The retry writes to a FRESH segment path because the
-  // first attempt's ffmpeg child may still hold the original file open.
-  // Skipped once shutdown has begun - at that point the "failure" is our
-  // own terminate() call.
   const runWorker = (index, startFrame, endFrame, segmentPath) =>
     spawnAttempt(index, startFrame, endFrame, segmentPath).catch((err) => {
       if (cleanedUp || (signal && signal.aborted)) throw err;
@@ -417,8 +422,10 @@ async function renderParallel(options) {
       process.stderr.write(`  Warning: worker ${index} failed on attempt 1 (${firstLine}); retrying once\n`);
       const retryPath = segmentPath.replace(/\.mp4$/, '-retry.mp4');
       segmentPaths[index] = retryPath;
-      // Reset this worker's progress entry so the tracker doesn't
-      // double-count attempt 1's frames.
+      // Reset tracking sets and progress entry cleanly before attempt 2.
+      renderingWorkers.delete(index);
+      forwardingWorkers.delete(index);
+      doneWorkers.delete(index);
       progress.updateWorker(index, { pct: 0, fps: 0, frame: 0, eta: 0, status: 'waiting', done: false });
       return spawnAttempt(index, startFrame, endFrame, retryPath).catch((retryErr) => {
         progress.updateWorker(index, { status: 'error' });
@@ -426,7 +433,6 @@ async function renderParallel(options) {
       });
     });
 
-  // Spawn workers
   progress.setPhase('spawning', `Launching ${numWorkers} worker threads...`);
   const workerPromises = [];
   for (let i = 0; i < numWorkers; i++) {
@@ -448,13 +454,9 @@ async function renderParallel(options) {
     say('');
     say(`  All ${numWorkers} workers done in ${renderTime}s. Concatenating...`);
 
-    progress.setPhase('concatenating', `Joining ${numWorkers} segments with stream copy (instant, no re-encode)...`);
-    // validate:false - the segments are uniform by construction (same worker
-    // recipe), so concat's per-segment ffprobe compatibility pass is skipped.
-    // Its missing/empty-segment check still runs.
+    progress.setPhase('concatenating', `Joining ${numWorkers} segments with stream copy...`);
     await concatSegments(segmentPaths, outputPath, { validate: false });
 
-    // Cleanup temp dir (recursive, force - handles any stray files + Windows locks)
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
 
     verifyOutput(outputPath, totalFrames, fps);
@@ -465,10 +467,6 @@ async function renderParallel(options) {
     say(`  Render complete: ${totalFrames.toLocaleString()} frames in ${elapsed.toFixed(1)}s (${minutes}min)`);
     say(`  Output: ${outputPath}`);
 
-    // Keep the dashboard alive briefly after completion so the user can see
-    // the final state. The timer intentionally holds the event loop open for
-    // the CLI; library callers that want renderParallel() to resolve and
-    // return immediately can pass dashboardLingerMs: 0.
     if (dashboardHandle) {
       if (dashboardLingerMs > 0) {
         setTimeout(() => {
@@ -479,15 +477,18 @@ async function renderParallel(options) {
       }
     }
 
-    return { outputPath, elapsed, totalFrames, avgFps: elapsed > 0 ? totalFrames / elapsed : 0 };
+    return {
+      outputPath,
+      elapsed,
+      totalFrames,
+      avgFps: elapsed > 0 ? totalFrames / elapsed : 0,
+      codec: resolvedCodec,
+      workers: numWorkers,
+    };
 
   } catch (err) {
-    // Mark the failure FIRST so the dashboard's next poll (1.5s cadence)
-    // shows the error phase instead of a frozen last-good state.
     if (typeof progress.fail === 'function') progress.fail(err);
     await cleanup();
-    // Leave the dashboard server up for the linger window so the browser can
-    // display the failure; the rejection below is immediate either way.
     if (dashboardHandle) {
       if (dashboardLingerMs > 0) {
         setTimeout(() => {
@@ -504,4 +505,4 @@ async function renderParallel(options) {
   }
 }
 
-module.exports = { renderParallel };
+module.exports = { renderParallel, sweepStaleTempDirs };

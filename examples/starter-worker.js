@@ -52,9 +52,13 @@ function renderFrame(frameNum, buffer) {
 // Plumbing below. Leave it alone unless you know why you are changing it.
 // ---------------------------------------------------------------------
 async function main() {
+  const defaultThreads = Number.isInteger(workerData.threads) && workerData.threads > 0
+    ? ['-threads', String(workerData.threads)]
+    : [];
   const codecArgs = Array.isArray(workerData.codecArgs) && workerData.codecArgs.length > 0
     ? workerData.codecArgs
-    : ['-c:v', 'libx264', '-preset', 'fast', '-crf', '20'];
+    : ['-c:v', 'libx264', '-preset', 'fast', '-crf', '20', ...defaultThreads];
+  const faststartArgs = workerData.faststart === false ? [] : ['-movflags', '+faststart'];
 
   const ffmpeg = spawn(process.env.FFMPEG_RENDER_PRO_FFMPEG || 'ffmpeg', [
     '-y',
@@ -62,7 +66,9 @@ async function main() {
     '-video_size', `${width}x${height}`, '-framerate', String(fps),
     '-i', 'pipe:0',
     ...codecArgs,
-    '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+    '-pix_fmt', 'yuv420p',
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    ...faststartArgs,
     segmentPath,
   ], { stdio: ['pipe', 'pipe', 'pipe'] });
 

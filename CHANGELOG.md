@@ -3,6 +3,44 @@
 All notable changes to `ffmpeg-render-pro` are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - 2026-12-10
+
+Major capability and performance upgrade while staying backward-compatible with `1.5.x`. Adds parallel video processing, image-sequence rendering, long-form crossfade looping, multi-layer ambient audio mixing, delivery profiles, parallel GPU encoding, BT.709 color tagging, and five new MCP tools.
+
+### Added
+
+- **Parallel video processing (`processVideo`, CLI `process`, MCP `process_video`):** Splits source videos into parallel FFmpeg chunks with hybrid frame-accurate seeking and overlap trimming so optical-flow `minterpolate` (`mci` or `blend`) runs across multiple workers without boundary glitches. Downscales before heavy filters and upscales after optical flow for faster renders. Supports pre-scale/crop (`cover`, `contain`, `stretch`), `--start`, `--duration`, `--target-duration`, `--speed`, `.cube` LUTs, color presets, GPU encoding, and live dashboard / MCP progress via FFmpeg `-progress pipe:1`.
+- **Image sequence renderer (`renderSequence`, CLI `sequence`, MCP `render_sequence`):** Natural-sorted folder or explicit file list to MP4 via `ffconcat`, with optional `.cube` 1D/3D LUTs, per-frame captions (`file_packet_meta` + `drawtext`), BT.709 color tags, and automatic log-slope CRF search to hit a `--max-mb` / `targetBytes` budget.
+- **Long-form loop builder (`buildLoop`, CLI `loop`, MCP `build_loop`):** Crossfades the clip's opening onto its tail once (`xfade` + `acrossfade`) with frame-locked video/audio durations so multi-hour loops stay in A/V sync, then repeats the master via instant `-c copy` concat to build 1-hour or 8-hour loops in seconds.
+- **Multi-layer ambient audio mixer (`mixAudio`, CLI `mix-audio`, MCP `mix_audio`):** Combines bed layers and sparse timed accents with `amix normalize=0` (no volume crushing), `alimiter=limit=0.95`, YouTube loudness targets (`shorts` -14 LUFS, `ambient` -22 LUFS, `sleep` -24 LUFS), and optional zero-reencode video muxing.
+- **Delivery profiles (`PROFILES`, `getProfile`, `listProfiles`, CLI `profiles` / `--profile=...`):** Built-in `yt-short`, `yt-short-60`, `yt-ambient`, `yt-1080p`, `yt-4k`, and `web-loop` targets usable across `process`, `sequence`, `render`, and `benchmark`.
+- **Media probing & faststart inspection (`probeMedia`, `probeMediaSync`, `isFaststart`, CLI `probe`, MCP `probe_video`):** Structured ffprobe output plus a zero-spawn MP4 box check confirming `moov` precedes `mdat`.
+- **Parallel GPU session detection (`probeMaxSessions`, `detectGPU().maxSessions`):** Probes actual concurrent GPU encode capacity (e.g. 8 on modern GeForce drivers) and caches it in `gpu-cache.json` (cache schema bumped to v4). Enables parallel GPU encoding via `renderParallel({ useGpu: true })` or CLI `--gpu`, with automatic fallback to CPU for tiny frames below hardware minimums (`<160px`).
+- **Standalone CLI commands for `grade`, `merge-audio`, and `concat`.**
+- **Color grading upgrades:** `.cube` LUT support (auto-detects `lut1d` vs `lut3d`), three space/night presets (`lunar`, `solar`, `deep-space`), and BT.709 color tagging.
+- **Audio merge upgrades:** `loudnessTarget` (`shorts`, `ambient`, `youtube`, `sleep`, or numeric LUFS), two-pass linear `loudnorm` (`twoPass: true`), `fadeIn`, `fadeOut`, and `padShort`.
+
+### Improved
+
+- **Faster parallel CPU renders:** Auto-caps per-worker `-threads` (`Math.floor(cpuCores / workers)`) to prevent x264 thread oversubscription across 8 parallel FFmpeg processes.
+- **No wasted disk rewrites on temp segments:** Drops `-movflags +faststart` on intermediate parallel segments (keeping it on final outputs and `concatSegments`).
+- **Cleaner NVENC quality:** `h264_nvenc` and `hevc_nvenc` now pass explicit `-rc vbr -cq <N> -b:v 0 -spatial-aq 1`.
+- **BT.709 limited-range color tagging** across `createEncoder`, `colorGrade`, `processVideo`, `renderSequence`, `buildLoop`, and bundled workers so YouTube and browsers keep dark scenes accurate.
+- **Shorter, practical README:** Rewritten around copy-paste commands for everyday video workflows and code rendering (~130 lines, half the previous length).
+
+### Fixed
+
+- **`createEncoder.writeFrame()` close-during-drain hang:** Now settles if FFmpeg exits before emitting a stdin error.
+- **Stale binary caches:** `checkFFmpeg()`, `getEncodersList()`, and `hasFfprobe()` now key their caches on the resolved binary path so changing `FFMPEG_RENDER_PRO_FFMPEG` / `_FFPROBE` mid-process takes effect immediately.
+- **Parallel segment probing in `concatSegments`:** Probes inputs concurrently with `Promise.all` instead of sequentially.
+- **Atomic dashboard JSON writes:** `ProgressTracker` writes temp-then-rename so polling never sees half-written JSON.
+- **Worker retry state cleanup:** `renderParallel` now resets worker state tracking sets and drops dead handles on retry.
+- **Zero `npm audit` vulnerabilities:** Upgraded `@modelcontextprotocol/sdk` to `^1.32.2`, `zod` to `^4.6.7`, and refreshed transitive lockfile dependencies.
+
+### Tests
+
+- Added `test/pipelines.test.js` covering `processVideo`, `renderSequence`, `buildLoop`, `mixAudio`, `mergeAudio` 2-pass/fades/padShort, `colorGrade` `.cube` LUTs, `probeMedia`/`isFaststart`, `PROFILES`, and real parallel GPU encoding. Expanded `test/mcp-smoke.js` and `.github/workflows/docker.yml` to verify all 12 MCP tools.
+
 ## [1.5.2] - 2026-09-04
 
 Dependency hygiene, four small fixes, and a shorter path to a first render. Fully backward-compatible: every CLI flag, API signature, MCP tool name, worker contract, and checkpoint file format from 1.5.x works unchanged.

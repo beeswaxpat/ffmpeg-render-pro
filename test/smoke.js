@@ -41,6 +41,12 @@ async function main() {
   // --- Module exports ---
   const lib = require('../src/index.js');
   test('index exports renderParallel', () => assert.strictEqual(typeof lib.renderParallel, 'function'));
+  test('index exports processVideo',   () => assert.strictEqual(typeof lib.processVideo, 'function'));
+  test('index exports renderSequence', () => assert.strictEqual(typeof lib.renderSequence, 'function'));
+  test('index exports buildLoop',      () => assert.strictEqual(typeof lib.buildLoop, 'function'));
+  test('index exports mixAudio',       () => assert.strictEqual(typeof lib.mixAudio, 'function'));
+  test('index exports probeMedia',     () => assert.strictEqual(typeof lib.probeMedia, 'function'));
+  test('index exports getProfile',     () => assert.strictEqual(typeof lib.getProfile, 'function'));
   test('index exports detectGPU',      () => assert.strictEqual(typeof lib.detectGPU, 'function'));
   test('index exports getConfig',      () => assert.strictEqual(typeof lib.getConfig, 'function'));
   test('index exports concatSegments', () => assert.strictEqual(typeof lib.concatSegments, 'function'));
@@ -48,7 +54,7 @@ async function main() {
   test('index exports mergeAudio',     () => assert.strictEqual(typeof lib.mergeAudio, 'function'));
   test('index exports startDashboard', () => assert.strictEqual(typeof lib.startDashboard, 'function'));
   test('index exports saveCheckpoint', () => assert.strictEqual(typeof lib.saveCheckpoint, 'function'));
-  test('COLOR_PRESETS has 5 presets',  () => assert.deepStrictEqual(Object.keys(lib.COLOR_PRESETS).sort(), ['cinematic', 'cool', 'noir', 'vintage', 'warm']));
+  test('COLOR_PRESETS has 8 presets',  () => assert.deepStrictEqual(Object.keys(lib.COLOR_PRESETS).sort(), ['cinematic', 'cool', 'deep-space', 'lunar', 'noir', 'solar', 'vintage', 'warm']));
 
   // --- checkFFmpeg ---
   const ff = lib.checkFFmpeg();

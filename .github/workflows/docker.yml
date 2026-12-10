@@ -56,10 +56,15 @@ jobs:
             '"name":"ffmpeg-render-pro"' \
             '"detect_gpu"' \
             '"system_info"' \
+            '"probe_video"' \
             '"render_video"' \
+            '"process_video"' \
+            '"render_sequence"' \
+            '"build_loop"' \
             '"get_worker_template"' \
             '"color_grade"' \
             '"merge_audio"' \
+            '"mix_audio"' \
             '"concat_videos"'
           do
             if ! grep -qF "$expected" handshake.json; then
@@ -73,4 +78,4 @@ jobs:
             exit 1
           fi
 
-          echo "handshake OK: 7 tools advertised over stdio"
+          echo "handshake OK: 12 tools advertised over stdio"
