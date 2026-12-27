@@ -131,3 +131,7 @@ FFMPEG_RENDER_PRO_DEBUG=1                           # full stack traces on CLI e
 
 - **GPU concurrency:** `detectGPU()` validates your hardware encoder (NVENC, VideoToolbox, AMF, VA-API, QSV) with a 256x256 real-args encode and probes how many concurrent GPU sessions your card handles (e.g. 8 on modern GeForce drivers). `processVideo` and `buildLoop` use GPU by default; `renderParallel` defaults to CPU `libx264` for deterministic `framemd5` output and switches to GPU when you pass `--gpu` / `useGpu: true`.
 - **Security:** Releases publish from GitHub Actions via npm OIDC trusted publishing with provenance attestation. The dashboard binds to `127.0.0.1` only with zero network calls or telemetry. `render_video` executes the worker script you pass, and custom FFmpeg filter strings can read local files; run with trusted scripts and inputs.
+
+## Built with ffmpeg-render-pro
+
+- **[1950s Television](https://1950stelevision.com/)**: Nearly 500 hours of public-domain 1950s broadcasts mastered to monochrome 4:3 HLS (`-16 LUFS` mono AAC, black-bar crop detection) across 10 synchronized VHF channels using `ffmpeg-render-pro` primitives (`detectGPU`, `probeMedia`, `ProgressTracker` and the live dashboard). ([watch live](https://1950stelevision.com/) · [mastering notes](https://1950stelevision.com/about/))
