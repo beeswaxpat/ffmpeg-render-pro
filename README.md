@@ -134,4 +134,4 @@ FFMPEG_RENDER_PRO_DEBUG=1                           # full stack traces on CLI e
 
 ## Built with ffmpeg-render-pro
 
-- **[1950s Television](https://1950stelevision.com/)**: Nearly 500 hours of public-domain 1950s broadcasts mastered to monochrome 4:3 HLS (`-16 LUFS` mono AAC, black-bar crop detection) across 10 synchronized VHF channels using `ffmpeg-render-pro` primitives (`detectGPU`, `probeMedia`, `ProgressTracker` and the live dashboard). ([watch live](https://1950stelevision.com/) · [mastering notes](https://1950stelevision.com/about/))
+- **[1950s Television](https://1950stelevision.com/)**: Over 1,200 hours of public-domain 1950s broadcasts mastered to monochrome 4:3 HLS (`-16 LUFS` mono AAC, black-bar crop detection) across 12 synchronized VHF channels using `ffmpeg-render-pro` primitives (`detectGPU`, `probeMedia`, `ProgressTracker` and the live dashboard). ([watch live](https://1950stelevision.com/) · [mastering notes](https://1950stelevision.com/about/))
